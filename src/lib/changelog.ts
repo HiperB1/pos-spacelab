@@ -8,6 +8,20 @@ export interface VersionNota {
 
 export const changelog: VersionNota[] = [
   {
+    version: "1.0.7",
+    fecha: "2026-12-01",
+    novedades: [
+      "Abono manual con concepto en Pedidos > Saldos: se registra un pago parcial del domiciliario y se descuenta del saldo pendiente",
+      "Abono marcando facturas: las facturas seleccionadas quedan como pagadas solo al confirmar con \"Guardar\"",
+      "Botón \"Limpiar no despachados\" en Pendientes para sacar de la lista los pedidos que no salieron, sin anular facturas ni mover inventario",
+    ],
+    correcciones: [
+      "\"Ingresos (Mes)\" en Inicio ya no suma todo el histórico: muestra solo las ventas del mes actual",
+      "\"Venta Hoy\" usa la fecha local y ya no se desfasa por la hora UTC",
+      "El gráfico de ventas mensuales ya no mezcla años distintos ni corre al mes anterior las facturas del día 1",
+    ],
+  },
+  {
     version: "1.0.6",
     fecha: "2026-09-22",
     novedades: [
