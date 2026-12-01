@@ -10,6 +10,7 @@ import { Card } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { getFacturas, getClientes, getSubproductos, getProdutos, getMateriasPrimas, getConfiguracion } from '../lib/database';
+import { calcularResumenVentas, ventasPorMes } from '../lib/ventas';
 import { useNavigation } from '../context/NavigationContext';
 import { toast } from 'sonner';
 
@@ -61,14 +62,7 @@ export function Dashboard() {
     const productos = data.productos.length;
     const totalInventario = data.materiasPrimas.length + data.subproductos.length + data.productos.length;
 
-    const hoy = new Date().toISOString().split('T')[0];
-    const ventaHoy = data.facturas
-      .filter(f => f.estado === 'activa' && f.fecha === hoy)
-      .reduce((sum, f) => sum + f.total, 0);
-
-    const ingresosMes = data.facturas
-      .filter(f => f.estado === 'activa')
-      .reduce((sum, f) => sum + f.total, 0);
+    const { ventaHoy, ingresosMes } = calcularResumenVentas(data.facturas);
 
     const metaDiaria = (data.config.meta_mensual || 0) / (data.config.dias_laborables || 1);
 
@@ -77,12 +71,8 @@ export function Dashboard() {
 
   const monthlyData: MonthlyData[] = useMemo(() => {
     const months = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
-    return months.map((month, idx) => {
-      const total = data.facturas
-        .filter(f => f.estado === 'activa' && new Date(f.fecha).getMonth() === idx)
-        .reduce((sum, f) => sum + f.total, 0);
-      return { name: month, total };
-    });
+    const totales = ventasPorMes(data.facturas, new Date().getFullYear());
+    return months.map((month, idx) => ({ name: month, total: totales[idx] }));
   }, [data]);
 
   const topProducts: TopProduct[] = useMemo(() => {
