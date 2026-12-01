@@ -78,8 +78,10 @@ export interface Abono {
   domiciliario_id: string;
   monto: number;
   fecha: string;
-  nota?: string;
+  nota?: string;            // Concepto del abono (ej. "Compra de filamento")
   comprobante?: string;
+  /** Facturas pagadas con este abono. Ausente en abonos manuales y en abonos viejos. */
+  factura_ids?: string[];
 }
 
 export interface Factura {
@@ -130,11 +132,13 @@ export interface Factura {
     | 'en_despacho'   // Con domiciliario
     | 'entregado'     // Completado
     | 'devuelto'       // Con problema
-    | 'cancelado';   // Por cliente
+    | 'cancelado'     // Por cliente
+    | 'descartado';   // Quitado de la lista de despacho (la factura sigue activa)
   domiciliario_id?: string;
   domiciliario_nome?: string;
   fecha_despacho?: string;
   fecha_entrega?: string;
+  fecha_descarte?: string;
   pagada?: boolean;
 }
 

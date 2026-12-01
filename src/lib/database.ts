@@ -1,3 +1,5 @@
+import { calcularSaldo, esFacturaAdeudada, estadoFacturas } from './abonos';
+import { descartarDomicilios } from './despacho';
 import type { Cliente, MateriaPrima, Subproducto, Produto, Combo, Factura, FacturaItem, Configuracion, Domiciliario, Cotizacion, CotizacionItem, NotaCredito, NotaCreditoItem, Abono } from './types';
 
 type DataStore = {
@@ -682,50 +684,48 @@ export function getSaldosDomiciliarios(): { domiciliario: Domiciliario; saldoPen
   const abonos = store.abonos || [];
   
   return domiciliarios.filter(d => d.activo).map(domi => {
-    const facturasDomi = facturas.filter(f => 
-      f.domiciliario_id === domi.id && 
-      f.estado === 'activa' &&
-      (f.estado_entrega === 'en_despacho' || f.estado_entrega === 'entregado')
-    );
-    
-    const totalFacturas = facturasDomi.reduce((sum, f) => sum + f.total, 0);
-    const totalAbonos = abonos.filter(a => a.domiciliario_id === domi.id).reduce((sum, a) => sum + a.monto, 0);
-    const saldoPendiente = Math.max(0, totalFacturas - totalAbonos);
-    
+    const facturasDomi = facturas.filter(f => esFacturaAdeudada(f, domi.id));
+    const abonosDomi = abonos.filter(a => a.domiciliario_id === domi.id);
     return {
       domiciliario: domi,
-      saldoPendiente,
-      facturasPendientes: facturasDomi.filter(f => !f.pagada).length
+      saldoPendiente: calcularSaldo(facturasDomi, abonosDomi),
+      facturasPendientes: estadoFacturas(facturasDomi, abonosDomi).filter(e => !e.pagada).length
     };
   });
 }
 
 export function getFacturasDomiciliario(domiciliarioId: string): Factura[] {
-  return (store.facturas || []).filter(f => 
-    f.domiciliario_id === domiciliarioId && 
-    f.estado === 'activa' &&
-    (f.estado_entrega === 'en_despacho' || f.estado_entrega === 'entregado')
-  ).sort((a, b) => new Date(b.fecha).getTime() - new Date(a.fecha).getTime());
+  return (store.facturas || []).filter(f => esFacturaAdeudada(f, domiciliarioId))
+    .sort((a, b) => new Date(b.fecha).getTime() - new Date(a.fecha).getTime());
 }
 
-export function marcarFacturaPagada(facturaId: string): void {
-  const fIdx = store.facturas.findIndex(f => f.id === facturaId);
-  if (fIdx >= 0) {
-    store.facturas[fIdx] = {
-      ...store.facturas[fIdx],
-      pagada: !store.facturas[fIdx].pagada
-    };
-    save();
-  }
-}
-
-export function addAbono(data: Omit<Abono, 'id'>): Abono {
-  const id = crypto.randomUUID();
-  const abono: Abono = { ...data, id };
+/**
+ * Guarda un abono. Si trae `factura_ids`, esas facturas quedan marcadas como pagadas.
+ * Todo se escribe en un solo save().
+ */
+export function registrarAbono(data: Omit<Abono, 'id'>): Abono {
+  const abono: Abono = { ...data, id: crypto.randomUUID() };
   if (!store.abonos) store.abonos = [];
   store.abonos.push(abono);
+  if (abono.factura_ids?.length) {
+    const ids = new Set(abono.factura_ids);
+    store.facturas = store.facturas.map(f => (ids.has(f.id) ? { ...f, pagada: true } : f));
+  }
   save();
   return abono;
+}
+
+/**
+ * Quita de la lista de despacho los domicilios pendientes (estado_entrega → 'descartado').
+ * No anula facturas, no toca stock ni Venndelo. Devuelve cuántos se quitaron.
+ */
+export function descartarDomiciliosPendientes(ids?: string[]): number {
+  const { facturas, descartados } = descartarDomicilios(store.facturas, new Date().toISOString(), ids);
+  if (descartados > 0) {
+    store.facturas = facturas;
+    save();
+  }
+  return descartados;
 }
 
 export function getAbonosDomiciliario(domiciliarioId: string): Abono[] {

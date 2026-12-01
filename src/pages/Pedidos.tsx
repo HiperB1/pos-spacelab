@@ -1,12 +1,15 @@
 import { useState, useMemo } from 'react';
-import { getFacturas, getDomiciliarios, addDomiciliario, despacharFactura, deleteDomiciliario, getSaldosDomiciliarios, getFacturasDomiciliario, marcarFacturaPagada, addAbono, getAbonosDomiciliario } from '../lib/database';
+import { getFacturas, getDomiciliarios, addDomiciliario, despacharFactura, deleteDomiciliario, getSaldosDomiciliarios, getFacturasDomiciliario, registrarAbono, getAbonosDomiciliario, descartarDomiciliosPendientes } from '../lib/database';
+import { calcularSaldo, calcularExcedente, estadoFacturas, montoSeleccion, construirAbonoPorFacturas, validarAbonoManual } from '../lib/abonos';
+import { esDomicilioPendiente, domiciliosPendientes } from '../lib/despacho';
+import type { Abono } from '../lib/types';
 import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import { Modal } from '../components/ui/Modal';
 import { Input } from '../components/ui/Input';
 import { Badge } from '../components/ui/Badge';
 import { DataTable, DataTableColumn } from '../components/ui/DataTable';
-import { toast } from 'sonner';
+import { toast } from '../lib/toast';
 import { 
   Truck, 
   Package, 
@@ -22,7 +25,9 @@ import {
   DollarSign,
   Wallet,
   ImagePlus,
-  History
+  History,
+  Eraser,
+  AlertTriangle
 } from 'lucide-react';
 
 const formatCurrency = (value: number) => new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', minimumFractionDigits: 0 }).format(value);
@@ -38,19 +43,100 @@ export function Pedidos() {
   const [selectedDomiId, setSelectedDomiId] = useState('');
   const [search, setSearch] = useState('');
   const [abonoData, setAbonoData] = useState({ monto: '', nota: '', comprobante: '' });
+  // Facturas marcadas en el modal de abono: solo selección en la UI hasta pulsar Guardar.
+  const [seleccion, setSeleccion] = useState<Set<string>>(new Set());
+  // Abono manual que supera el saldo, esperando confirmación.
+  const [abonoExcedido, setAbonoExcedido] = useState<{ abono: Omit<Abono, 'id'>; exceso: number } | null>(null);
+  const [showLimpiar, setShowLimpiar] = useState(false);
 
-  const facturas = useMemo(() => getFacturas(), [showDispatchModal]);
+  const facturas = useMemo(() => getFacturas(), [showDispatchModal, refreshTrigger]);
   const domiciliarios = useMemo(() => getDomiciliarios(), [showDomiManager, showDispatchModal]);
   const saldos = useMemo(() => getSaldosDomiciliarios(), [showDispatchModal, showAbonoModal, refreshTrigger]);
   const facturasDomi = useMemo(() => showAbonoModal ? getFacturasDomiciliario(showAbonoModal.domiciliario.id) : [], [showAbonoModal, refreshTrigger]);
   const abonosDomi = useMemo(() => showAbonoModal ? getAbonosDomiciliario(showAbonoModal.domiciliario.id) : [], [showAbonoModal, refreshTrigger]);
 
+  const estadosDomi = useMemo(() => estadoFacturas(facturasDomi, abonosDomi), [facturasDomi, abonosDomi]);
+  const saldoDomi = useMemo(() => calcularSaldo(facturasDomi, abonosDomi), [facturasDomi, abonosDomi]);
+  const excedenteDomi = useMemo(() => calcularExcedente(facturasDomi, abonosDomi), [facturasDomi, abonosDomi]);
+  const pendientesDomi = estadosDomi.filter(e => !e.pagada).length;
+  const montoSeleccionado = montoSeleccion(estadosDomi, seleccion);
+  const pendientesDespacho = useMemo(() => domiciliosPendientes(facturas), [facturas]);
+
+  const cerrarAbonoModal = () => {
+    setShowAbonoModal(null);
+    setSeleccion(new Set());
+    setAbonoData({ monto: '', nota: '', comprobante: '' });
+    setAbonoExcedido(null);
+  };
+
+  const toggleSeleccion = (id: string) => {
+    setSeleccion(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  };
+
+  const guardarAbono = (abono: Omit<Abono, 'id'>) => {
+    registrarAbono(abono);
+    toast.success(`Abono de ${formatCurrency(abono.monto)} registrado`);
+    setSeleccion(new Set());
+    setAbonoData({ monto: '', nota: '', comprobante: '' });
+    setAbonoExcedido(null);
+    setRefreshTrigger(prev => prev + 1);
+  };
+
+  const handleGuardarAbono = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!showAbonoModal) return;
+    const domiId = showAbonoModal.domiciliario.id;
+    const fecha = new Date().toISOString();
+
+    if (seleccion.size > 0) {
+      const abono = construirAbonoPorFacturas(domiId, estadosDomi, seleccion, fecha, {
+        nota: abonoData.nota,
+        comprobante: abonoData.comprobante,
+      });
+      if (!abono) {
+        toast.error('Las facturas seleccionadas ya están pagadas');
+        return;
+      }
+      guardarAbono(abono);
+      return;
+    }
+
+    const v = validarAbonoManual(abonoData.monto, saldoDomi);
+    if (!v.ok) {
+      toast.error(v.error);
+      return;
+    }
+    const abono: Omit<Abono, 'id'> = {
+      domiciliario_id: domiId,
+      monto: v.monto,
+      fecha,
+      nota: abonoData.nota.trim() || 'Abono manual',
+      ...(abonoData.comprobante ? { comprobante: abonoData.comprobante } : {}),
+    };
+    if (v.excede) {
+      setAbonoExcedido({ abono, exceso: v.exceso });
+      return;
+    }
+    guardarAbono(abono);
+  };
+
+  const handleLimpiarPendientes = () => {
+    const n = descartarDomiciliosPendientes(pendientesDespacho.map(f => f.id));
+    setShowLimpiar(false);
+    setRefreshTrigger(prev => prev + 1);
+    toast.success(`${n} domicilio${n !== 1 ? 's' : ''} quitado${n !== 1 ? 's' : ''} de la lista de despacho`);
+  };
+
   const filtrados = useMemo(() => {
     return facturas.filter(f => {
       if (f.estado !== 'activa') return false;
       const matchStatus = tab === 'pendientes' 
-        ? (!f.estado_entrega || f.estado_entrega === 'pendiente')
-        : (f.estado_entrega === 'en_despacho' || f.estado_entrega === 'despachado');
+        ? esDomicilioPendiente(f)
+        : (f.estado_entrega === 'en_despacho' || (f.estado_entrega as string) === 'despachado');
       
       const matchSearch = search === '' || 
         f.numero.toLowerCase().includes(search.toLowerCase()) ||
@@ -149,7 +235,7 @@ export function Pedidos() {
             className={`px-6 py-2 rounded-xl text-sm font-bold transition-all flex items-center gap-2 ${tab === 'pendientes' ? 'bg-indigo-500 text-white' : 'text-white/40 hover:text-white'}`}
           >
             <Clock className="w-4 h-4" /> Pendientes
-            <Badge variant={tab === 'pendientes' ? 'info' : 'warning'}>{facturas.filter(f => f.estado === 'activa' && (!f.estado_entrega || f.estado_entrega === 'pendiente')).length}</Badge>
+            <Badge variant={tab === 'pendientes' ? 'info' : 'warning'}>{pendientesDespacho.length}</Badge>
           </button>
           <button 
             onClick={() => setTab('despachados')}
@@ -164,6 +250,17 @@ export function Pedidos() {
             <Wallet className="w-4 h-4" /> Saldos
           </button>
         </div>
+        {tab === 'pendientes' && (
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={pendientesDespacho.length === 0}
+            onClick={() => setShowLimpiar(true)}
+            title="Quitar de la lista de despacho los domicilios que no se van a despachar (las facturas no se anulan)"
+          >
+            <Eraser className="w-4 h-4 mr-2" /> Limpiar no despachados
+          </Button>
+        )}
         <div className="relative flex-1 max-w-md">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-white/20" />
           <input 
@@ -345,15 +442,18 @@ export function Pedidos() {
       </Modal>
 
       {/* Modal Abonar */}
-      <Modal show={!!showAbonoModal} onClose={() => { setShowAbonoModal(null); setAbonoData({ monto: '', nota: '', comprobante: '' }); }} title={`Abono - ${showAbonoModal?.domiciliario?.nome}`} size="xl">
+      <Modal show={!!showAbonoModal} onClose={cerrarAbonoModal} title={`Abono - ${showAbonoModal?.domiciliario?.nome}`} size="xl">
         <div className="space-y-6">
           <div className="flex items-center justify-between bg-amber-500/10 p-4 rounded-2xl border border-amber-500/20">
             <div>
               <p className="text-xs text-amber-400 uppercase tracking-wider">Saldo Pendiente</p>
-              <p className="text-3xl font-bold text-white">{formatCurrency(showAbonoModal?.saldoPendiente || 0)}</p>
+              <p className="text-3xl font-bold text-white">{formatCurrency(saldoDomi)}</p>
+              {excedenteDomi > 0 && (
+                <p className="text-xs text-emerald-400 mt-1">Saldo a favor del mensajero: {formatCurrency(excedenteDomi)}</p>
+              )}
             </div>
             <div className="text-right">
-              <p className="text-xs text-white/40">{showAbonoModal?.facturasPendientes} factura{showAbonoModal?.facturasPendientes !== 1 ? 's' : ''} pendiente{showAbonoModal?.facturasPendientes !== 1 ? 's' : ''}</p>
+              <p className="text-xs text-white/40">{pendientesDomi} factura{pendientesDomi !== 1 ? 's' : ''} pendiente{pendientesDomi !== 1 ? 's' : ''}</p>
             </div>
           </div>
 
@@ -363,33 +463,44 @@ export function Pedidos() {
               <h4 className="text-sm font-bold text-white/40 uppercase tracking-widest flex items-center gap-2">
                 <Package className="w-4 h-4" /> Facturas Asignadas
               </h4>
+              <p className="text-xs text-white/30">Marca las facturas que el mensajero paga y pulsa "Guardar abono". Nada se registra hasta guardar.</p>
               <div className="space-y-2 max-h-[300px] overflow-y-auto pr-2">
-                {facturasDomi.map(f => (
-                  <div 
-                    key={f.id} 
-                    className={`p-4 rounded-2xl border transition-all ${f.pagada ? 'bg-emerald-500/10 border-emerald-500/30' : 'bg-white/5 border-white/10'}`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-3">
-                        <button
-                          onClick={() => { marcarFacturaPagada(f.id); setRefreshTrigger(prev => prev + 1); }}
-                          className={`w-6 h-6 rounded-full border-2 flex items-center justify-center transition-all ${f.pagada ? 'bg-emerald-500 border-emerald-500' : 'border-white/30 hover:border-emerald-400'}`}
-                        >
-                          {f.pagada && <CheckCircle className="w-4 h-4 text-white" />}
-                        </button>
-                        <div>
-                          <p className="font-bold text-white">{f.numero}</p>
-                          <p className="text-xs text-white/40">{f.cliente_nome}</p>
+                {estadosDomi.map(({ factura: f, abonado, restante, pagada }) => {
+                  const marcada = seleccion.has(f.id);
+                  const seleccionable = restante > 0;
+                  return (
+                    <div
+                      key={f.id}
+                      className={`p-4 rounded-2xl border transition-all ${marcada ? 'bg-indigo-500/15 border-indigo-500/50' : pagada ? 'bg-emerald-500/10 border-emerald-500/30' : 'bg-white/5 border-white/10'}`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            disabled={!seleccionable}
+                            onClick={() => toggleSeleccion(f.id)}
+                            title={seleccionable ? (marcada ? 'Quitar de la selección' : 'Marcar para abonar') : 'Factura pagada'}
+                            className={`w-6 h-6 rounded-full border-2 flex items-center justify-center transition-all ${marcada ? 'bg-indigo-500 border-indigo-500' : pagada ? 'bg-emerald-500 border-emerald-500 cursor-default' : 'border-white/30 hover:border-indigo-400'}`}
+                          >
+                            {(marcada || pagada) && <CheckCircle className="w-4 h-4 text-white" />}
+                          </button>
+                          <div>
+                            <p className="font-bold text-white">{f.numero}</p>
+                            <p className="text-xs text-white/40">{f.cliente_nome}</p>
+                          </div>
+                        </div>
+                        <div className="text-right">
+                          <p className={`font-bold ${pagada ? 'text-emerald-400 line-through' : 'text-white'}`}>{formatCurrency(f.total)}</p>
+                          {!pagada && abonado > 0 && (
+                            <p className="text-xs text-amber-400">Abonado {formatCurrency(abonado)} · resta {formatCurrency(restante)}</p>
+                          )}
+                          <p className="text-xs text-white/40">{new Date(f.fecha).toLocaleDateString('es-CO')}</p>
                         </div>
                       </div>
-                      <div className="text-right">
-                        <p className={`font-bold ${f.pagada ? 'text-emerald-400 line-through' : 'text-white'}`}>{formatCurrency(f.total)}</p>
-                        <p className="text-xs text-white/40">{new Date(f.fecha).toLocaleDateString('es-CO')}</p>
-                      </div>
                     </div>
-                  </div>
-                ))}
-                {facturasDomi.length === 0 && (
+                  );
+                })}
+                {estadosDomi.length === 0 && (
                   <div className="text-center py-8 text-white/20 italic">No hay facturas asignadas</div>
                 )}
               </div>
@@ -406,12 +517,13 @@ export function Pedidos() {
                     <div className="flex items-center justify-between">
                       <div>
                         <p className="font-bold text-emerald-400">{formatCurrency(a.monto)}</p>
-                        <p className="text-xs text-white/40">{a.nota || 'Sin nota'}</p>
+                        <p className="text-xs text-white/60">{a.nota || 'Sin concepto'}</p>
+                        <p className="text-[10px] text-white/30 uppercase tracking-wider">{a.factura_ids?.length ? 'Por facturas' : 'Manual'}</p>
                       </div>
                       <div className="text-right">
                         <p className="text-xs text-white/40">{new Date(a.fecha).toLocaleDateString('es-CO')}</p>
                         {a.comprobante && (
-                          <button 
+                          <button
                             onClick={() => a.comprobante && setShowComprobante(a.comprobante)}
                             className="text-xs text-indigo-400 hover:text-indigo-300 flex items-center gap-1"
                           >
@@ -428,38 +540,30 @@ export function Pedidos() {
               </div>
 
               {/* Formulario Abono */}
-              <form 
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!abonoData.monto || parseFloat(abonoData.monto) <= 0) {
-                    toast.error('Ingresa un monto válido');
-                    return;
-                  }
-                  addAbono({
-                    domiciliario_id: showAbonoModal.domiciliario.id,
-                    monto: parseFloat(abonoData.monto),
-                    fecha: new Date().toISOString(),
-                    nota: abonoData.nota,
-                    comprobante: abonoData.comprobante
-                  });
-                  toast.success('Abono registrado');
-                  setAbonoData({ monto: '', nota: '', comprobante: '' });
-                }}
-                className="space-y-3 bg-white/5 p-4 rounded-2xl border border-white/5"
-              >
-                <p className="text-xs font-bold text-white/40 uppercase">Registrar Nuevo Abono</p>
-                <Input 
-                  label="Monto" 
-                  type="number" 
-                  value={abonoData.monto} 
-                  onChange={e => setAbonoData({...abonoData, monto: e.target.value})}
-                  placeholder="0"
-                />
-                <Input 
-                  label="Nota (opcional)" 
-                  value={abonoData.nota} 
+              <form onSubmit={handleGuardarAbono} className="space-y-3 bg-white/5 p-4 rounded-2xl border border-white/5">
+                <p className="text-xs font-bold text-white/40 uppercase">
+                  {seleccion.size > 0 ? 'Abono por facturas seleccionadas' : 'Abono manual'}
+                </p>
+                {seleccion.size > 0 ? (
+                  <div className="flex items-center justify-between bg-indigo-500/10 border border-indigo-500/30 rounded-xl p-3">
+                    <span className="text-sm text-white/70">{seleccion.size} factura{seleccion.size !== 1 ? 's' : ''} marcada{seleccion.size !== 1 ? 's' : ''}</span>
+                    <span className="text-lg font-bold text-white">{formatCurrency(montoSeleccionado)}</span>
+                  </div>
+                ) : (
+                  <Input
+                    label="Monto"
+                    type="number"
+                    min="0"
+                    value={abonoData.monto}
+                    onChange={e => setAbonoData({...abonoData, monto: e.target.value})}
+                    placeholder="0"
+                  />
+                )}
+                <Input
+                  label="Concepto (opcional)"
+                  value={abonoData.nota}
                   onChange={e => setAbonoData({...abonoData, nota: e.target.value})}
-                  placeholder="Ej: Abono parcial, transferencia..."
+                  placeholder="Ej: Compra de filamento, transferencia..."
                 />
                 <div className="space-y-1">
                   <label className="text-xs font-bold text-white/40">Comprobante (opcional)</label>
@@ -471,7 +575,7 @@ export function Pedidos() {
                       if (file) {
                         const reader = new FileReader();
                         reader.onloadend = () => {
-                          setAbonoData({...abonoData, comprobante: reader.result as string});
+                          setAbonoData(prev => ({...prev, comprobante: reader.result as string}));
                         };
                         reader.readAsDataURL(file);
                       }
@@ -491,11 +595,53 @@ export function Pedidos() {
                     </div>
                   )}
                 </div>
-                <Button type="submit" className="w-full">
-                  <DollarSign className="w-4 h-4 mr-2" /> Registrar Abono
-                </Button>
+                <div className="flex gap-2">
+                  {seleccion.size > 0 && (
+                    <Button type="button" variant="secondary" onClick={() => setSeleccion(new Set())}>
+                      Quitar selección
+                    </Button>
+                  )}
+                  <Button type="submit" className="flex-1">
+                    <DollarSign className="w-4 h-4 mr-2" /> Guardar abono
+                  </Button>
+                </div>
               </form>
             </div>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Modal Confirmar abono mayor al saldo */}
+      <Modal show={!!abonoExcedido} onClose={() => setAbonoExcedido(null)} title="El abono supera lo que debe" size="md">
+        <div className="space-y-4">
+          <div className="flex gap-3 bg-amber-500/10 border border-amber-500/30 rounded-2xl p-4">
+            <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+            <div className="text-sm text-white/80 space-y-1">
+              <p>El mensajero debe <b>{formatCurrency(saldoDomi)}</b> y vas a abonar <b>{formatCurrency(abonoExcedido?.abono.monto || 0)}</b>.</p>
+              <p>Quedaría un saldo a favor del mensajero de <b>{formatCurrency(abonoExcedido?.exceso || 0)}</b>.</p>
+            </div>
+          </div>
+          <div className="flex justify-end gap-3">
+            <Button variant="secondary" onClick={() => setAbonoExcedido(null)}>Corregir monto</Button>
+            <Button onClick={() => abonoExcedido && guardarAbono(abonoExcedido.abono)}>Abonar de todas formas</Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Modal Confirmar limpieza de domicilios no despachados */}
+      <Modal show={showLimpiar} onClose={() => setShowLimpiar(false)} title="Limpiar no despachados" size="md">
+        <div className="space-y-4">
+          <p className="text-white/80">
+            Se quitarán <b className="text-white">{pendientesDespacho.length} domicilio{pendientesDespacho.length !== 1 ? 's' : ''}</b> de la lista de despacho.
+          </p>
+          <p className="text-sm text-white/50">
+            Las facturas no se anulan ni se eliminan: siguen activas en Facturas y Reportes, y el inventario no cambia. Solo dejan de aparecer como domicilios pendientes.
+          </p>
+          <div className="flex justify-end gap-3">
+            <Button variant="secondary" onClick={() => setShowLimpiar(false)}>Cancelar</Button>
+            <Button variant="danger" onClick={handleLimpiarPendientes}>
+              <Eraser className="w-4 h-4 mr-2" /> Quitar {pendientesDespacho.length}
+            </Button>
           </div>
         </div>
       </Modal>
