@@ -396,8 +396,22 @@ export function createFactura(data: any): any {
   const prefijo = store.configuracion.prefijo;
   const numero = `${prefijo}${store.configuracion.siguiente_numero.toString().padStart(5, '0')}`;
   
+  for (const i of data.items || []) {
+    if (!Number.isInteger(i.quantidade) || i.quantidade < 1) {
+      throw new Error(`La cantidad de "${i.descripcion}" debe ser un número entero mayor o igual a 1.`);
+    }
+    if (!Number.isFinite(i.precio) || i.precio < 0) {
+      throw new Error(`El precio de "${i.descripcion}" no puede ser negativo. Para rebajar el valor usa el campo Descuento.`);
+    }
+  }
   const subtotal = data.items.reduce((sum: number, i: any) => sum + (i.quantidade * i.precio), 0);
   const descuento = data.descuento || 0;
+  if (!Number.isFinite(descuento) || descuento < 0) {
+    throw new Error('El descuento no puede ser negativo.');
+  }
+  if (descuento > subtotal) {
+    throw new Error('El descuento no puede superar el subtotal de los productos.');
+  }
   const costoEnvio = data.costo_envio || 0;
   const iva = 0; // IVA no aplica en MySpace — el campo existe por compatibilidad
   const total = subtotal - descuento + costoEnvio;
@@ -482,12 +496,15 @@ export function updateFacturaVenndelo(
     costoEnvio?: number;
     /** Total reconciliado (subtotal − descuento + flete real de Venndelo). */
     total?: number;
+    /** Descuento ajustado para que la factura cuadre con el total de Venndelo. */
+    descuento?: number;
   }
 ): void {
   const idx = store.facturas.findIndex(f => f.id === facturaId);
   if (idx >= 0) {
     const costoEnvioValido = typeof data.costoEnvio === 'number' && Number.isFinite(data.costoEnvio) && data.costoEnvio >= 0;
     const totalValido = typeof data.total === 'number' && Number.isFinite(data.total) && data.total >= 0;
+    const descuentoValido = typeof data.descuento === 'number' && Number.isFinite(data.descuento);
     store.facturas[idx] = {
       ...store.facturas[idx],
       venndelo_order_id: data.venndeloOrderId,
@@ -498,7 +515,8 @@ export function updateFacturaVenndelo(
       venndelo_shipment_created: data.shipmentCreated ?? store.facturas[idx].venndelo_shipment_created,
       venndelo_label_local_path: data.venndeloLabelLocalPath ?? store.facturas[idx].venndelo_label_local_path,
       costo_envio: costoEnvioValido ? data.costoEnvio! : store.facturas[idx].costo_envio,
-      total: totalValido ? data.total! : store.facturas[idx].total
+      total: totalValido ? data.total! : store.facturas[idx].total,
+      descuento: descuentoValido ? data.descuento! : store.facturas[idx].descuento
     };
     save();
     console.log('[database] updateFacturaVenndelo: factura actualizada', {

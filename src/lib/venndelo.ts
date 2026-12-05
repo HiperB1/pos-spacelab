@@ -1,5 +1,6 @@
 import { getConfiguracion, getProdutos, addProduto, updateProductRow } from './database';
 import type { Factura } from './types';
+import { defaultsPesoMedidas } from './pesoMedidas';
 
 const VENNDELO_API_BASE = 'https://api.venndelo.com/v1/admin';
 const VENNDELO_LAST_SYNC_KEY = 'venndelo_products_last_sync';
@@ -466,6 +467,8 @@ export type CreateOrderResult = {
   shippingTotal?: number;
   /** Total del pedido según Venndelo (reintegro + flete). */
   total?: number;
+  /** Subtotal de productos según Venndelo (Σ unit_price × quantity que registró). */
+  subtotal?: number;
   /** Descuento total que Venndelo registró (anticipo de envío). */
   totalDiscount?: number;
   /** false si se envió un anticipo y Venndelo no lo aplicó: cobraría de más en la puerta. */
@@ -528,7 +531,11 @@ export function distribuirDescuento(items: OrderItemInput[], descuento: number):
   const targetTotal = itemsTotal - (aplicaDescuento ? descuento : 0);
 
   if (!aplicaDescuento) {
-    return { itemsAjustados: items, ajusteResiduo: 0, targetTotal, aplicaDescuento };
+    // Venndelo maneja pesos enteros: sin descuento también se redondea cada unit_price,
+    // si no Venndelo lo redondea a su manera y el COD deja de cuadrar con la factura.
+    const redondeados = items.map(i => (Number.isInteger(i.precio) ? i : { ...i, precio: Math.round(i.precio) }));
+    const totalRedondeado = redondeados.reduce((sum, i) => sum + i.precio * i.quantidade, 0);
+    return { itemsAjustados: redondeados, ajusteResiduo: 0, targetTotal: totalRedondeado, aplicaDescuento };
   }
 
   const itemsAjustados: OrderItemInput[] = items.map(item => {
@@ -677,6 +684,120 @@ export function saldoContraEntrega(total: number, anticipo: number | undefined |
   return Math.max(0, total - (Number(anticipo) || 0));
 }
 
+/**
+ * Valida que los montos se puedan enviar a Venndelo tal como se facturaron. Retorna el
+ * mensaje de error, o null si todo cuadra. Venndelo recibe el descuento repartido en los
+ * unit_price (ver distribuirDescuento): si no se puede repartir (descuento ≥ subtotal) o
+ * alguna línea queda en $0, enviar el pedido haría que Venndelo cobre algo distinto de la
+ * factura (p. ej. el producto completo en la puerta), así que se bloquea.
+ */
+export function validarMontosPedidoVenndelo(items: OrderItemInput[], descuento: number): string | null {
+  for (const item of items) {
+    if (!Number.isInteger(item.quantidade) || item.quantidade < 1) {
+      return `La cantidad de "${item.descripcion}" debe ser un número entero mayor o igual a 1.`;
+    }
+    if (!Number.isFinite(item.precio) || item.precio <= 0) {
+      return `El precio de "${item.descripcion}" debe ser mayor a $0. Venndelo no acepta productos en $0 ni líneas negativas; para rebajar el valor usa el campo Descuento.`;
+    }
+  }
+  const desc = Number(descuento) || 0;
+  if (desc < 0) return 'El descuento no puede ser negativo.';
+  if (desc === 0) return null;
+  const { itemsAjustados, aplicaDescuento } = distribuirDescuento(items, desc);
+  if (!aplicaDescuento) {
+    return 'El descuento debe ser menor al subtotal de los productos para enviarlo a Venndelo. Si no, Venndelo cobraría el precio completo en la puerta.';
+  }
+  const lineaEnCero = itemsAjustados.find(i => i.precio < 1);
+  if (lineaEnCero) {
+    return `Con este descuento "${lineaEnCero.descripcion}" quedaría en $0 y Venndelo rechaza productos sin precio. Reduce el descuento.`;
+  }
+  return null;
+}
+
+/**
+ * Compara lo que Venndelo cobrará con lo que la factura espera. `totalVenndelo` es
+ * order.total (ya descontado el anticipo); se compara contra el total de la factura
+ * (subtotal − descuento + flete real de Venndelo) menos el anticipo enviado.
+ * Retorna null si Venndelo no devolvió `total`.
+ */
+export function verificarTotalPedido(params: {
+  facturaSubtotal: number;
+  descuento: number;
+  costoEnvio: number;
+  anticipo: number;
+  totalVenndelo: number | undefined;
+}): { esperado: number; totalVenndelo: number; diferencia: number; cuadra: boolean } | null {
+  const { facturaSubtotal, descuento, costoEnvio, anticipo, totalVenndelo } = params;
+  if (typeof totalVenndelo !== 'number' || !Number.isFinite(totalVenndelo)) return null;
+  const totalFactura = facturaSubtotal - (Number(descuento) || 0) + (Number(costoEnvio) || 0);
+  const esperado = saldoContraEntrega(totalFactura, anticipo);
+  const diferencia = totalVenndelo - esperado;
+  return { esperado, totalVenndelo, diferencia, cuadra: Math.abs(diferencia) <= 1 };
+}
+
+/**
+ * Decide qué montos guarda la factura después de crear el pedido en Venndelo.
+ * - El flete siempre se reconcilia con el real de Venndelo (shippingTotal).
+ * - Si el total de Venndelo no cuadra con la factura (verificarTotalPedido), la factura
+ *   adopta los números de Venndelo: total = productos según Venndelo + flete, y el
+ *   descuento se ajusta (subtotal de la factura − productos según Venndelo) para que
+ *   subtotal − descuento + flete − anticipo = lo que se cobra en la puerta.
+ *   Productos según Venndelo = order.subtotal; si no viene, se deduce de order.total.
+ */
+export function reconciliarMontosFactura(params: {
+  facturaSubtotal: number;
+  descuento: number;
+  costoEnvioFactura: number;
+  totalFactura: number;
+  anticipo: number;
+  order: Pick<CreateOrderResult, 'shippingTotal' | 'subtotal' | 'total' | 'totalDiscount'>;
+}): {
+  costoEnvio: number;
+  descuento: number;
+  total: number;
+  reconciliaFlete: boolean;
+  ajustadoAVenndelo: boolean;
+  verificacion: ReturnType<typeof verificarTotalPedido>;
+} {
+  const { facturaSubtotal, costoEnvioFactura, totalFactura, anticipo, order } = params;
+  const descuentoFactura = Number(params.descuento) || 0;
+  const reconciliaFlete = typeof order.shippingTotal === 'number' && Number.isFinite(order.shippingTotal) && order.shippingTotal >= 0;
+  const costoEnvio = reconciliaFlete ? order.shippingTotal! : (Number(costoEnvioFactura) || 0);
+  const totalConFlete = reconciliaFlete ? facturaSubtotal - descuentoFactura + costoEnvio : (Number(totalFactura) || 0);
+
+  const verificacion = verificarTotalPedido({
+    facturaSubtotal,
+    descuento: descuentoFactura,
+    costoEnvio,
+    anticipo,
+    totalVenndelo: order.total,
+  });
+
+  const base = { costoEnvio, descuento: descuentoFactura, total: totalConFlete, reconciliaFlete, ajustadoAVenndelo: false, verificacion };
+  if (!verificacion || verificacion.cuadra) return base;
+
+  let productosVenndelo: number | undefined;
+  if (typeof order.subtotal === 'number' && Number.isFinite(order.subtotal)) {
+    productosVenndelo = order.subtotal;
+  } else if (reconciliaFlete) {
+    // total = productos + flete − descuentos GLOBAL (anticipo)
+    const descuentosVenndelo = typeof order.totalDiscount === 'number' && Number.isFinite(order.totalDiscount) ? order.totalDiscount : 0;
+    productosVenndelo = verificacion.totalVenndelo + descuentosVenndelo - costoEnvio;
+  }
+  if (productosVenndelo === undefined || productosVenndelo < 0) return base;
+  // Venndelo registró productos por MÁS que el subtotal sin descuento (p. ej. precio de
+  // catálogo mayor): el descuento quedaría negativo. Es una anomalía para revisar a mano,
+  // así que la factura no se toca y solo queda el aviso persistente con botón de cancelar.
+  if (productosVenndelo > facturaSubtotal) return base;
+
+  return {
+    ...base,
+    descuento: facturaSubtotal - productosVenndelo,
+    total: productosVenndelo + costoEnvio,
+    ajustadoAVenndelo: true,
+  };
+}
+
 export async function createOrder(
   factura: Factura,
   items: OrderItemInput[],
@@ -684,7 +805,12 @@ export async function createOrder(
   config: { ciudad_origen: string; empresa_nome: string; empresa_telefono: string; empresa_direccion: string },
   anticipoEnvio: number = 0
 ): Promise<CreateOrderResult | null> {
+  // Antes de cualquier llamada: si el descuento no se puede aplicar, NO enviar precios llenos.
+  const errorMontos = validarMontosPedidoVenndelo(items, factura.descuento || 0);
+  if (errorMontos) throw new Error(errorMontos);
+
   const origen = await resolverOrigenVenndelo(config.ciudad_origen, apiKey);
+  const pesoMedidasDefault = defaultsPesoMedidas(getConfiguracion());
   const ciudades = await getCiudades();
   const ciudadDestino = ciudades.find(c => c.code === factura.ciudad_destino);
 
@@ -735,12 +861,13 @@ export async function createOrder(
       // Peso TOTAL de la línea (peso unitario × cantidad). Venndelo calcula el flete
       // a partir de este peso; debe coincidir con cotizarEnvio() (envio.ts), que también
       // multiplica por la cantidad. Antes enviaba solo el peso unitario → subcobro.
-      weight: (item.peso_kg ?? 0.5) * item.quantidade,
+      // Defaults compartidos con cotizarEnvio() (pesoMedidas.ts, según Configuración).
+      weight: (item.peso_kg ?? pesoMedidasDefault.peso_kg) * item.quantidade,
       weight_unit: 'KG',
       dimensions_unit: 'CM',
-      height: item.alto_cm ?? 15,
-      width: item.ancho_cm ?? 20,
-      length: item.largo_cm ?? 20,
+      height: item.alto_cm ?? pesoMedidasDefault.alto_cm,
+      width: item.ancho_cm ?? pesoMedidasDefault.ancho_cm,
+      length: item.largo_cm ?? pesoMedidasDefault.largo_cm,
       ...tipoLineaVenndelo(item.venndelo_variation_id)
     })),
     payment_method_code: factura.payment_method_code || 'EXTERNAL_PAYMENT',
@@ -840,6 +967,7 @@ export async function createOrder(
       shipments: orderData.shipments,
       shippingTotal,
       total: typeof orderData.total === 'number' ? orderData.total : undefined,
+      subtotal: typeof orderData.subtotal === 'number' ? orderData.subtotal : undefined,
       totalDiscount,
       anticipoAplicado,
     };
@@ -1018,12 +1146,18 @@ export async function cancelOrder(
   let detail = '';
   try {
     const errJson = JSON.parse(errorText);
-    detail = errJson.message || errJson.detail || errJson.error || '';
+    const raw = errJson.message || errJson.detail || errJson.error?.message || errJson.error || '';
+    // errJson.error puede ser un objeto: convertir a texto sin lanzar TypeError
+    detail = typeof raw === 'string' ? raw : JSON.stringify(raw);
   } catch { detail = errorText.substring(0, 300); }
 
-  // Si ya estaba cancelado no es un error crítico
-  if (response.status === 400 && detail.toLowerCase().includes('cancel')) {
-    return { success: true, alreadyCancelled: true };
+  // Un 400 también significa "no se puede cancelar" (p. ej. ya despachado): solo se
+  // considera "ya cancelado" si Venndelo lo confirma con el estado real del pedido.
+  if (response.status === 400) {
+    const actual = await getOrder(orderId, apiKey);
+    if (actual?.status === 'CANCELLED') {
+      return { success: true, alreadyCancelled: true };
+    }
   }
 
   throw new Error(`HTTP ${response.status}: ${detail}`);
