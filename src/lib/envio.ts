@@ -1,6 +1,7 @@
 import { getConfiguracion } from './database';
 import { resolverOrigenVenndelo, tipoLineaVenndelo } from './venndelo';
 import type { Cotizacion } from './types';
+import { defaultsPesoMedidas } from './pesoMedidas';
 
 const VENNDELO_API_BASE = 'https://api.venndelo.com/v1/admin';
 
@@ -269,10 +270,8 @@ export async function cotizarEnvio(
   }
 
   const origen = await resolverOrigenVenndelo(config.ciudad_origen, apiKey);
-  const pesoDefault = config.peso_default_kg || 0.5;
-  const altoDefault = config.alto_default_cm || 15;
-  const anchoDefault = config.ancho_default_cm || 20;
-  const largoDefault = config.largo_default_cm || 20;
+  const { peso_kg: pesoDefault, alto_cm: altoDefault, ancho_cm: anchoDefault, largo_cm: largoDefault } =
+    defaultsPesoMedidas(config);
 
   try {
     const response = await fetch(`${VENNDELO_API_BASE}/orders/quotation`, {
