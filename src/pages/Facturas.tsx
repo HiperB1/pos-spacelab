@@ -1,9 +1,13 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { getAllFacturas, getFacturaById, createFactura, getSiguienteNumero, anularFactura, getConfiguracion } from '../lib/facturas';
 import { getProdutos, getCombos, getClientes, updateFacturaVenndelo, desvincularPedidoVenndelo } from '../lib/database';
 import { gerarPDFFactura, gerarPDFGuia } from '../lib/pdf';
-import { getCiudades, createOrder, createShipment, generateLabel, getOrder, cancelOrder, distribuirDescuento, saldoContraEntrega, type CreateOrderResult, type OrderItemInput } from '../lib/venndelo';
+import { getCiudades, createOrder, createShipment, generateLabel, getOrder, cancelOrder, distribuirDescuento, saldoContraEntrega, reconciliarMontosFactura, type CreateOrderResult, type OrderItemInput } from '../lib/venndelo';
 import { cotizarEnvioSimple, type ItemEnvio } from '../lib/envio';
+import { esErrorAmbiguoCreacion, SOLUCION_ERROR_AMBIGUO } from '../lib/venndeloPedidoErrores';
+import { pesoCombo } from '../lib/pesoMedidas';
+import { validarMontosFactura } from '../lib/facturaValidacion';
+import { debeSugerirAnticipo, aplicarSugerenciaAnticipo, anticipoTrasCotizar } from '../lib/anticipoSugerencia';
 import type { CiudadVenndelo } from '../lib/venndelo';
 import { exportToExcel, exportToCSV } from '../lib/export';
 import { DataTable, DataTableColumn } from '../components/ui/DataTable';
@@ -166,6 +170,11 @@ export function Facturas() {
   const [showExport, setShowExport] = useState(false);
   const [showAnular, setShowAnular] = useState<any>(null);
   const [motivoAnulacion, setMotivoAnulacion] = useState('');
+  // Error al cancelar en Venndelo: si existe, el modal pide confirmación explícita para anular igual.
+  const [anularError, setAnularError] = useState<string | null>(null);
+  const [anulando, setAnulando] = useState(false);
+  // Factura cuyo reintento de "Crear pedido" espera confirmación (evita duplicar pedidos).
+  const [confirmarReintento, setConfirmarReintento] = useState<any>(null);
 
   const [busqueda, setBusqueda] = useState('');
   const [filtroEstado, setFiltroEstado] = useState('todas');
@@ -183,6 +192,8 @@ export function Facturas() {
   const [notas, setNotas] = useState('');
   const [descuento, setDescuento] = useState(0);
   const [anticipoEnvio, setAnticipoEnvio] = useState(0);
+  // true tras "Usar anticipo": el anticipo se iguala al envío cuando se vuelva a cotizar.
+  const anticipoSigueEnvioRef = useRef(false);
   const [items, setItems] = useState<ItemFactura[]>([
     { tipo_item: 'inventario', origen: 'produto', descripcion: '', quantidade: 1, precio: 0 }
   ]);
@@ -202,6 +213,10 @@ export function Facturas() {
     tracking: string;
   } | null>(null);
   const [creatingVenndelo, setCreatingVenndelo] = useState(false);
+  // Evita doble envío de "Emitir Factura" (doble clic o Enter mientras se cotiza/crea
+  // el pedido): el ref corta en seco la segunda llamada; el estado deshabilita el botón.
+  const submittingRef = useRef(false);
+  const [submitting, setSubmitting] = useState(false);
   const [costoEnvio, setCostoEnvio] = useState(0);
   const [cargandoEnvio, setCargandoEnvio] = useState(false);
   const [envioCalculado, setEnvioCalculado] = useState(false);
@@ -299,17 +314,26 @@ export function Facturas() {
     }
   }
 
+  // Cualquier cambio de ítems cambia peso, valor declarado y comisión COD: la
+  // cotización de envío previa deja de valer (igual que al cambiar el descuento).
+  function invalidarCotizacionEnvio() {
+    if (tipoPedido === 'nacional') setEnvioCalculado(false);
+  }
+
   function addItem() {
+    invalidarCotizacionEnvio();
     setItems([...items, { tipo_item: 'inventario', origen: 'produto', descripcion: '', quantidade: 1, precio: 0 }]);
   }
 
   function removeItem(index: number) {
     if (items.length > 1) {
+      invalidarCotizacionEnvio();
       setItems(items.filter((_, i) => i !== index));
     }
   }
 
   function updateItem(index: number, field: keyof ItemFactura, value: any) {
+    invalidarCotizacionEnvio();
     const newItems = [...items];
     newItems[index] = { ...newItems[index], [field]: value };
     setItems(newItems);
@@ -325,6 +349,12 @@ export function Facturas() {
     newItems[index].venndelo_variation_id = undefined;
     newItems[index].descripcion = '';
     newItems[index].precio = 0;
+    // No heredar peso/medidas del producto anterior de la fila
+    newItems[index].peso_kg = undefined;
+    newItems[index].alto_cm = undefined;
+    newItems[index].ancho_cm = undefined;
+    newItems[index].largo_cm = undefined;
+    invalidarCotizacionEnvio();
 
     if (tipo === 'inventario') {
       if (newItems[index].origen === 'combo') {
@@ -332,6 +362,7 @@ export function Facturas() {
         newItems[index].combo_id = id;
         newItems[index].descripcion = combo ? `COMBO: ${combo.nome}` : '';
         newItems[index].precio = combo?.preco || 0;
+        newItems[index].peso_kg = pesoCombo(combo, productos, getConfiguracion());
       } else {
         const prod = productos.find(p => p.id === id);
         newItems[index].produto_id = id;
@@ -390,6 +421,7 @@ export function Facturas() {
       );
       setCostoEnvio(precio);
       setEnvioCalculado(true);
+      setAnticipoEnvio(a => anticipoTrasCotizar(a, precio, anticipoSigueEnvioRef.current));
       toast.success(`Envío cotizado: ${formatCurrency(precio)}`);
     } catch (e: any) {
       const errMsg = e?.message || 'Error desconocido';
@@ -401,9 +433,27 @@ export function Facturas() {
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true);
+    try {
+      await emitirFactura();
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
+  }
+
+  async function emitirFactura() {
     const validItems = items.filter(i => i.descripcion && i.quantidade > 0);
     if (validItems.length === 0) {
       toast.error('Debe agregar al menos un ítem válido');
+      return;
+    }
+
+    const errorMontos = validarMontosFactura(validItems, descuento, tipoPedido);
+    if (errorMontos) {
+      toast.error(errorMontos, { duration: 10000 });
       return;
     }
 
@@ -433,6 +483,7 @@ export function Facturas() {
     }));
 
     let costoEnvioFinal = costoEnvio;
+    let anticipoFinal = aplicaAnticipo ? anticipoEnvio : 0;
     if (tipoPedido === 'nacional' && !envioCalculado) {
       const itemsConPrecio = validItems.filter(i => i.precio > 0);
       if (itemsConPrecio.length > 0 && ciudadDestino) {
@@ -450,6 +501,10 @@ export function Facturas() {
             );
             setCostoEnvio(costoEnvioFinal);
             setEnvioCalculado(true);
+            if (aplicaAnticipo) {
+              anticipoFinal = anticipoTrasCotizar(anticipoFinal, costoEnvioFinal, anticipoSigueEnvioRef.current);
+              setAnticipoEnvio(anticipoFinal);
+            }
           } catch (e: any) {
             // No se crea la factura: con la cotización fallida quedaría con envío $0 y,
             // si el pedido también falla, con un total inconsistente sin que nadie lo note.
@@ -459,6 +514,11 @@ export function Facturas() {
           }
         }
       }
+    }
+
+    if (anticipoFinal > subtotal - descuento) {
+      toast.error('El anticipo no puede superar el valor de los productos. Si el cliente pagó todo por adelantado, usa el método "Ya Pagado".');
+      return;
     }
 
     try {
@@ -471,7 +531,7 @@ export function Facturas() {
         notas,
         descuento,
         costo_envio: tipoPedido === 'nacional' ? costoEnvioFinal : 0,
-        anticipo_envio: aplicaAnticipo ? anticipoEnvio : 0,
+        anticipo_envio: anticipoFinal,
         tipo_pedido: tipoPedido,
         payment_method_code: paymentMethod,
         ciudad_destino: tipoPedido === 'nacional' ? ciudadDestino : '',
@@ -486,8 +546,8 @@ export function Facturas() {
       setShowNueva(false);
       loadData();
       resetForm();
-    } catch (e) {
-      toast.error('Error al crear factura');
+    } catch (e: any) {
+      toast.error('Error al crear factura' + (e?.message ? `: ${e.message}` : ''));
     }
   }
 
@@ -581,7 +641,12 @@ export function Facturas() {
         venndeloError = true;
         const errMsg = e?.message || 'Error desconocido';
         console.error('[Facturas] createOrder error:', errMsg);
-        const { causa, solucion } = interpretarErrorVenndelo(errMsg);
+        const interpretado = interpretarErrorVenndelo(errMsg);
+        // Error ambiguo (red, timeout, 5xx, sin ID): el pedido pudo crearse igual, así que
+        // no se sugiere reintentar sino revisar el panel de Venndelo primero.
+        const ambiguo = esErrorAmbiguoCreacion(errMsg);
+        const causa = interpretado.causa;
+        const solucion = ambiguo ? SOLUCION_ERROR_AMBIGUO : interpretado.solucion;
         toast.custom((t) => (
           <div className="bg-surface border border-red-500/20 rounded-2xl p-5 shadow-2xl max-w-md w-full" onClick={() => toast.dismiss(t)}>
             <div className="flex items-start gap-3">
@@ -589,7 +654,7 @@ export function Facturas() {
                 <span className="text-xl">⚠️</span>
               </div>
               <div className="flex-1 min-w-0">
-                <p className="text-sm font-bold text-white">Pedido no creado en Venndelo</p>
+                <p className="text-sm font-bold text-white">{ambiguo ? 'Pedido sin confirmar en Venndelo' : 'Pedido no creado en Venndelo'}</p>
                 <p className="text-xs text-red-400 font-semibold mt-2">¿Por qué ocurrió?</p>
                 <p className="text-xs text-white/70 mt-1 leading-relaxed">{causa}</p>
                 <p className="text-xs text-yellow-400 font-semibold mt-2">¿Qué hacer?</p>
@@ -605,6 +670,15 @@ export function Facturas() {
       if (venndeloError) {
         // Ya se manejó arriba, no hacer nada más aquí
       } else if (order) {
+        // Guardar el vínculo apenas Venndelo responde, antes de crear envío/guía (que
+        // pueden tardar ~40 s): si la app se cierra o falla a mitad, la factura ya queda
+        // ligada al pedido y no se ofrece "Crear pedido" (que lo duplicaría).
+        updateFacturaVenndelo(f.id, {
+          venndeloOrderId: order.id,
+          pin: order.pin,
+          status: order.status
+        });
+
         let tracking = '';
         let labelUrl = '';
         let shipmentCreated = false;
@@ -618,8 +692,12 @@ export function Facturas() {
           try {
             await createShipment(order.id, config.api_key_venndelo);
             shipmentCreated = true;
-          } catch (_e) {
-            // Silencioso — se puede generar desde el modal/historial
+          } catch (e: any) {
+            console.error('[Facturas] createShipment error:', e?.message || e);
+            toast.warning(
+              `Pedido ${order.pin || order.id} creado en Venndelo, pero no se pudo crear el envío: ${e?.message || 'error desconocido'}. No hay guía ni tracking todavía: genéralos desde el botón Guía del historial.`,
+              { duration: 15000 }
+            );
           }
         } else {
           // Ya tiene envío → extraer tracking si existe
@@ -638,17 +716,32 @@ export function Facturas() {
             // Descargar localmente
             const filename = `guia_${f.numero}.pdf`;
             localPath = await downloadGuideLocally(labelUrl, filename);
-          } catch (_e) {
-            // Silencioso — el usuario puede generar la guía desde el botón Guía
+          } catch (e: any) {
+            console.error('[Facturas] generateLabel error:', e?.message || e);
+            toast.warning(
+              `Pedido ${order.pin || order.id} creado en Venndelo, pero no se pudo generar la guía: ${e?.message || 'error desconocido'}. Genérala desde el botón Guía del historial.`,
+              { duration: 15000 }
+            );
           }
         }
 
-        // Reconciliar el flete con el valor real que cobrará Venndelo: la cotización
-        // previa (factura.costo_envio) puede diferir unos pesos del flete de creación.
-        // Se adopta el de Venndelo para que el total de la factura coincida con el COD.
-        const reconcilia = typeof order.shippingTotal === 'number' && Number.isFinite(order.shippingTotal) && order.shippingTotal >= 0;
-        const costoEnvioReal = reconcilia ? order.shippingTotal! : (f.costo_envio ?? 0);
-        const totalReal = reconcilia ? (f.subtotal - (f.descuento || 0) + costoEnvioReal) : (f.total ?? 0);
+        // Reconciliar con lo que realmente cobrará Venndelo: el flete de creación puede
+        // diferir unos pesos de la cotización, y si el total del pedido no cuadra (p. ej.
+        // Venndelo repreció las líneas e ignoró el descuento) la factura adopta los números
+        // de Venndelo (productos + flete, con el descuento ajustado) para cuadrar con el
+        // cobro en la puerta. Igual se avisa de forma persistente y se ofrece cancelar.
+        const anticipoEnviado = f.payment_method_code === 'COD' ? Math.round(Number(f.anticipo_envio) || 0) : 0;
+        const montos = reconciliarMontosFactura({
+          facturaSubtotal: f.subtotal,
+          descuento: f.descuento || 0,
+          costoEnvioFactura: f.costo_envio ?? 0,
+          totalFactura: f.total ?? 0,
+          anticipo: anticipoEnviado,
+          order,
+        });
+        const costoEnvioReal = montos.costoEnvio;
+        const totalReal = montos.total;
+        const descuentoReal = montos.descuento;
 
         updateFacturaVenndelo(f.id, {
           venndeloOrderId: order.id,
@@ -658,14 +751,22 @@ export function Facturas() {
           status: order.status,
           shipmentCreated,
           venndeloLabelLocalPath: localPath || undefined,
-          ...(reconcilia ? { costoEnvio: costoEnvioReal, total: totalReal } : {})
+          ...(montos.reconciliaFlete || montos.ajustadoAVenndelo ? { costoEnvio: costoEnvioReal, total: totalReal } : {}),
+          ...(montos.ajustadoAVenndelo ? { descuento: descuentoReal } : {})
         });
+
+        const verificacion = montos.verificacion;
+        if (verificacion && !verificacion.cuadra) {
+          console.warn('[Facturas] Total de Venndelo distinto al de la factura:', { factura: f.numero, ...verificacion, subtotalVenndelo: order.subtotal, ajustadoAVenndelo: montos.ajustadoAVenndelo });
+          mostrarAvisoDiferenciaTotal(f, order, verificacion, anticipoEnviado, montos.ajustadoAVenndelo ? { descuentoOriginal: f.descuento || 0, descuentoNuevo: descuentoReal, totalNuevo: totalReal } : null);
+        }
 
       setVenndeloResult({
         factura: {
           ...f,
           costo_envio: costoEnvioReal,
           total: totalReal,
+          descuento: descuentoReal,
           venndelo_order_id: order.id,
           venndelo_tracking: tracking,
           venndelo_label_url: labelUrl,
@@ -706,13 +807,14 @@ export function Facturas() {
     const productosActuales = getProdutos();
     const itemsOrden: OrderItemInput[] = f.items.map((item: any) => {
       const prod = item.produto_id ? productosActuales.find((p: any) => p.id === item.produto_id) : undefined;
+      const combo = item.combo_id ? getCombos().find((c: any) => c.id === item.combo_id) : undefined;
       return {
         descripcion: item.descripcion,
         quantidade: item.quantidade,
         precio: item.precio,
         venndelo_id: prod?.venndelo_id,
         venndelo_variation_id: prod?.venndelo_variation_id,
-        peso_kg: prod?.peso_kg,
+        peso_kg: combo ? pesoCombo(combo, productosActuales, getConfiguracion()) : prod?.peso_kg,
         alto_cm: prod?.alto_cm,
         ancho_cm: prod?.ancho_cm,
         largo_cm: prod?.largo_cm,
@@ -723,11 +825,92 @@ export function Facturas() {
     loadData();
   }
 
+  function mostrarAvisoDiferenciaTotal(
+    f: any,
+    order: CreateOrderResult,
+    verificacion: { esperado: number; totalVenndelo: number; diferencia: number },
+    anticipo: number,
+    ajuste: { descuentoOriginal: number; descuentoNuevo: number; totalNuevo: number } | null
+  ) {
+    const ref = order.pin || order.id;
+    const cobraDeMas = verificacion.diferencia > 0;
+    toast.custom((t) => (
+      <div className="bg-surface border border-red-500/40 rounded-2xl p-5 shadow-2xl max-w-md w-full">
+        <div className="flex items-start gap-3">
+          <div className="w-10 h-10 rounded-xl bg-red-500/10 flex items-center justify-center shrink-0">
+            <span className="text-xl">⚠️</span>
+          </div>
+          <div className="flex-1 min-w-0">
+            <p className="text-sm font-bold text-white">El total de Venndelo no coincide con la factura {f.numero}</p>
+            <p className="text-xs text-white/70 mt-1.5 leading-relaxed">
+              Venndelo {cobraDeMas ? 'cobrará DE MÁS' : 'cobrará de menos'} en el pedido {ref}: diferencia de {formatCurrency(Math.abs(verificacion.diferencia))}.
+            </p>
+            <div className="text-xs text-white/70 mt-2 font-mono leading-relaxed">
+              <div>Factura (a cobrar{anticipo > 0 ? ', sin anticipo' : ''}): {formatCurrency(verificacion.esperado)}</div>
+              <div>Venndelo (total del pedido): {formatCurrency(verificacion.totalVenndelo)}</div>
+              {typeof order.subtotal === 'number' && (
+                <div>Productos según Venndelo: {formatCurrency(order.subtotal)} (factura: {formatCurrency(f.subtotal - (f.descuento || 0))})</div>
+              )}
+            </div>
+            {ajuste && (
+              <p className="text-xs text-white/80 mt-2 leading-relaxed">
+                La factura se ajustó a los valores de Venndelo para que cuadre con lo que se cobra en la puerta:
+                descuento {formatCurrency(ajuste.descuentoOriginal)} → {formatCurrency(ajuste.descuentoNuevo)}, total {formatCurrency(ajuste.totalNuevo)}.
+              </p>
+            )}
+            <p className="text-[11px] text-yellow-400/80 mt-2 leading-relaxed">
+              Puede que Venndelo haya ignorado el descuento. Revisa el pedido en el panel de Venndelo. Si el cobro no es correcto, cancélalo.
+            </p>
+            <div className="flex gap-2 mt-3">
+              <button
+                type="button"
+                className="px-3 py-1.5 rounded-lg bg-red-500/20 text-red-300 text-xs font-bold hover:bg-red-500/30"
+                onClick={() => { toast.dismiss(t); void cancelarPedidoPorDiferencia(f, order.id); }}
+              >
+                Cancelar pedido en Venndelo
+              </button>
+              <button
+                type="button"
+                className="px-3 py-1.5 rounded-lg bg-white/10 text-white/70 text-xs font-bold hover:bg-white/20"
+                onClick={() => toast.dismiss(t)}
+              >
+                Mantener pedido
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    ), { duration: Infinity });
+  }
+
+  /** Cancela el pedido recién creado por diferencia de total; solo lo marca CANCELLED si Venndelo lo confirma. */
+  async function cancelarPedidoPorDiferencia(f: any, orderId: string) {
+    const config = getConfiguracion();
+    if (!config.api_key_venndelo) {
+      toast.error('API Key de Venndelo no configurada: cancela el pedido desde el panel de Venndelo.');
+      return;
+    }
+    try {
+      await cancelOrder(orderId, config.api_key_venndelo);
+      const confirmado = await getOrder(orderId, config.api_key_venndelo);
+      if (confirmado?.status === 'CANCELLED') {
+        updateFacturaVenndelo(f.id, { venndeloOrderId: orderId, status: 'CANCELLED' });
+        toast.success(`Pedido cancelado en Venndelo. La factura ${f.numero} sigue activa: anúlala o crea el pedido de nuevo.`, { duration: 10000 });
+      } else {
+        toast.error(`Venndelo no confirmó la cancelación (estado: ${confirmado?.status || 'desconocido'}). Revísalo en el panel de Venndelo.`, { duration: 15000 });
+      }
+    } catch (e: any) {
+      toast.error(`No se pudo cancelar el pedido en Venndelo: ${e?.message || e}. Cancélalo desde el panel.`, { duration: 15000 });
+    }
+    loadData();
+  }
+
   function resetForm() {
     setFormData({ cliente_id: '', cliente_nome: '', cliente_celular: '', cliente_nit: '', cliente_direccion: '' });
     setNotas('');
     setDescuento(0);
     setAnticipoEnvio(0);
+    anticipoSigueEnvioRef.current = false;
     setItems([{ tipo_item: 'inventario', origen: 'produto', descripcion: '', quantidade: 1, precio: 0 }]);
     setTipoPedido('local');
     setBarrioMedellin('');
@@ -738,35 +921,62 @@ export function Facturas() {
     setCiudadDestino('');
     setCostoEnvio(0);
     setEnvioCalculado(false);
-    setVenndeloResult(null);
-    setShowVenndeloSuccess(false);
+    // No se resetean venndeloResult/showVenndeloSuccess: resetForm corre justo después de
+    // registrarPedidoVenndelo (mismo batch) y apagaría el modal "Pedido creado en Venndelo".
+    // El modal se cierra solo con su botón/onClose.
   }
 
+  function cerrarAnular() {
+    setShowAnular(null);
+    setMotivoAnulacion('');
+    setAnularError(null);
+  }
+
+  /**
+   * Anula una factura. Si tiene pedido Venndelo, primero lo cancela allá y solo anula en
+   * local si Venndelo lo confirmó. Si la cancelación falla (o no hay API key), muestra el
+   * error en el modal y exige un segundo clic explícito ("Anular de todas formas").
+   */
   async function handleAnular() {
-    if (showAnular && motivoAnulacion.trim()) {
-      anularFactura(showAnular.id, motivoAnulacion);
+    if (!showAnular || !motivoAnulacion.trim() || anulando) return;
+    const factura = showAnular;
+    const tieneVenndelo = factura.tipo_pedido === 'nacional' && !!factura.venndelo_order_id;
+    const refPedido = factura.venndelo_pin || factura.venndelo_order_id;
 
-      // Si es envío nacional, cancelar el pedido en Venndelo
-      if (showAnular.tipo_pedido === 'nacional' && showAnular.venndelo_order_id) {
-        const config = getConfiguracion();
-        if (config.api_key_venndelo) {
-          try {
-            await cancelOrder(showAnular.venndelo_order_id, config.api_key_venndelo);
-            updateFacturaVenndelo(showAnular.id, {
-              venndeloOrderId: showAnular.venndelo_order_id,
-              status: 'CANCELLED'
-            });
-          } catch (e: any) {
-            toast.warning('Factura anulada localmente, pero no se pudo cancelar en Venndelo: ' + (e?.message || e));
-          }
-        }
+    if (tieneVenndelo && !anularError) {
+      const config = getConfiguracion();
+      if (!config.api_key_venndelo) {
+        setAnularError(`No hay API Key de Venndelo configurada: no se puede cancelar el pedido ${refPedido}. Si anulas igual, el pedido seguirá activo en Venndelo y podría despacharse y cobrarse.`);
+        return;
       }
-
-      toast.success('Factura anulada correctamente');
-      setShowAnular(null);
-      setMotivoAnulacion('');
-      loadData();
+      setAnulando(true);
+      try {
+        await cancelOrder(factura.venndelo_order_id, config.api_key_venndelo);
+        anularFactura(factura.id, motivoAnulacion);
+        updateFacturaVenndelo(factura.id, {
+          venndeloOrderId: factura.venndelo_order_id,
+          status: 'CANCELLED'
+        });
+        toast.success(`Pedido ${refPedido} cancelado en Venndelo y factura anulada`);
+        cerrarAnular();
+        loadData();
+      } catch (e: any) {
+        setAnularError(`Venndelo no confirmó la cancelación del pedido ${refPedido}: ${e?.message || e}. Puede que ya esté despachado: revisa el panel de Venndelo. Si anulas igual, el pedido seguirá activo y podría cobrarse.`);
+      } finally {
+        setAnulando(false);
+      }
+      return;
     }
+
+    // Sin pedido Venndelo, o confirmación explícita tras un fallo al cancelar.
+    anularFactura(factura.id, motivoAnulacion);
+    if (tieneVenndelo) {
+      toast.warning(`Factura anulada solo en local. El pedido ${refPedido} sigue activo en Venndelo: cancélalo manualmente desde el panel.`, { duration: 15000 });
+    } else {
+      toast.success('Factura anulada correctamente');
+    }
+    cerrarAnular();
+    loadData();
   }
 
   const handleViewPDF = useCallback(async (factura: any) => {
@@ -967,6 +1177,17 @@ export function Facturas() {
   // pagó y se descuenta de lo que cobra el transportador, sin tocar el precio del producto.
   const aplicaAnticipo = tipoPedido === 'nacional' && paymentMethod === 'COD';
   const saldoACobrar = saldoContraEntrega(total, aplicaAnticipo ? anticipoEnvio : 0);
+  const sugerirAnticipo = debeSugerirAnticipo({ tipoPedido, paymentMethod, descuento, costoEnvio });
+
+  function usarAnticipoEnLugarDeDescuento() {
+    const r = aplicarSugerenciaAnticipo(costoEnvio);
+    setDescuento(r.descuento);
+    setAnticipoEnvio(r.anticipoEnvio);
+    anticipoSigueEnvioRef.current = r.anticipoSigueEnvio;
+    // Sin descuento cambia el valor declarado: el envío se vuelve a cotizar (al cotizar o
+    // al emitir) y el anticipo se iguala al nuevo valor.
+    if (r.recotizar) setEnvioCalculado(false);
+  }
 
   const columns: DataTableColumn<Factura>[] = useMemo(() => [
     { key: 'numero', header: 'Número', sortable: true, searchable: true },
@@ -1025,7 +1246,7 @@ export function Facturas() {
             </Button>
           )}
           {item.tipo_pedido === 'nacional' && item.estado === 'activa' && !item.venndelo_order_id && (
-            <Button variant="secondary" size="sm" onClick={() => handleCrearPedidoPendiente(item)} disabled={creatingVenndelo} title="El pedido no se creó en Venndelo: reintentar">
+            <Button variant="secondary" size="sm" onClick={() => setConfirmarReintento(item)} disabled={creatingVenndelo} title="El pedido no se creó en Venndelo: reintentar">
               <RefreshCw className={`w-4 h-4 mr-1 ${creatingVenndelo ? 'animate-spin' : ''}`} /> Crear pedido
             </Button>
           )}
@@ -1179,7 +1400,7 @@ export function Facturas() {
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={() => { setTipoPedido('local'); setCostoEnvio(0); setEnvioCalculado(false); }}
+                onClick={() => { setTipoPedido('local'); setCostoEnvio(0); setEnvioCalculado(false); anticipoSigueEnvioRef.current = false; }}
                 className={`flex-1 py-3 px-4 rounded-xl text-sm font-medium transition-colors ${
                   tipoPedido === 'local'
                     ? 'bg-primary/20 text-primary border border-primary/30'
@@ -1259,7 +1480,7 @@ export function Facturas() {
                   <div className="flex gap-2">
                     <button
                       type="button"
-                      onClick={() => { setPaymentMethod('EXTERNAL_PAYMENT'); setCostoEnvio(0); setEnvioCalculado(false); }}
+                      onClick={() => { setPaymentMethod('EXTERNAL_PAYMENT'); setCostoEnvio(0); setEnvioCalculado(false); anticipoSigueEnvioRef.current = false; }}
                       className={`flex-1 py-3 px-4 rounded-xl text-sm font-medium transition-colors text-left ${
                         paymentMethod === 'EXTERNAL_PAYMENT'
                           ? 'bg-primary/20 text-primary border border-primary/30'
@@ -1383,8 +1604,8 @@ export function Facturas() {
                           </div>
                         )}
                       </td>
-                      <td className="p-2"><input type="number" className="w-full bg-transparent border-none focus:ring-0 text-white text-center" value={item.quantidade} onChange={e => updateItem(idx, 'quantidade', parseInt(e.target.value) || 0)} required /></td>
-                      <td className="p-2"><input type="number" className="w-full bg-transparent border-none focus:ring-0 text-white" value={item.precio} onChange={e => updateItem(idx, 'precio', parseFloat(e.target.value) || 0)} required /></td>
+                      <td className="p-2"><input type="number" className="w-full bg-transparent border-none focus:ring-0 text-white text-center" value={item.quantidade} min="1" step="1" onChange={e => updateItem(idx, 'quantidade', parseInt(e.target.value) || 0)} required /></td>
+                      <td className="p-2"><input type="number" className="w-full bg-transparent border-none focus:ring-0 text-white" value={item.precio} step="1" onChange={e => updateItem(idx, 'precio', Math.round(parseFloat(e.target.value) || 0))} required /></td>
                       <td className="px-4 py-2 text-right font-mono text-white">{formatCurrency(item.quantidade * item.precio)}</td>
                       <td className="p-2">
                         {items.length > 1 && <button type="button" onClick={() => removeItem(idx)} className="text-white/20 hover:text-red-400"><X className="w-4 h-4" /></button>}
@@ -1421,8 +1642,9 @@ export function Facturas() {
                   <input
                     type="number"
                     value={descuento}
+                    min="0"
                     onChange={e => {
-                      setDescuento(parseFloat(e.target.value) || 0);
+                      setDescuento(Math.max(0, parseFloat(e.target.value) || 0));
                       // El descuento cambia el valor declarado y por tanto el flete:
                       // invalidar la cotización para que se recalcule (queda en gris).
                       if (tipoPedido === 'nacional') setEnvioCalculado(false);
@@ -1430,6 +1652,21 @@ export function Facturas() {
                     className="w-full pl-6 pr-3 py-1.5 bg-white/5 border border-white/10 rounded-xl text-sm text-white focus:border-primary/50 outline-none transition-colors"
                   />
                 </div>
+                {sugerirAnticipo && (
+                  <div className="mt-1 rounded-xl border border-yellow-500/30 bg-yellow-500/10 p-2.5 text-[11px] text-yellow-200 leading-relaxed">
+                    <p>
+                      ¿El cliente pagó el envío por adelantado? Usa <strong>Anticipo de envío</strong> en vez de descuento:
+                      el descuento baja el valor declarado y cambia el costo del envío.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={usarAnticipoEnLugarDeDescuento}
+                      className="mt-1.5 px-2.5 py-1 rounded-lg bg-yellow-500/20 text-yellow-100 font-bold hover:bg-yellow-500/30"
+                    >
+                      Usar anticipo
+                    </button>
+                  </div>
+                )}
               </div>
               {aplicaAnticipo && (
                 <div className="flex flex-col gap-1 pb-2 border-b border-white/5">
@@ -1438,7 +1675,7 @@ export function Facturas() {
                     {costoEnvio > 0 && (
                       <button
                         type="button"
-                        onClick={() => setAnticipoEnvio(Math.round(costoEnvio))}
+                        onClick={() => { anticipoSigueEnvioRef.current = false; setAnticipoEnvio(Math.round(costoEnvio)); }}
                         className="text-[10px] font-bold text-primary hover:underline"
                         title="El cliente pagó exactamente el envío cotizado"
                       >
@@ -1451,7 +1688,7 @@ export function Facturas() {
                     <input
                       type="number"
                       value={anticipoEnvio}
-                      onChange={e => setAnticipoEnvio(Math.max(0, parseFloat(e.target.value) || 0))}
+                      onChange={e => { anticipoSigueEnvioRef.current = false; setAnticipoEnvio(Math.max(0, parseFloat(e.target.value) || 0)); }}
                       className="w-full pl-6 pr-3 py-1.5 bg-white/5 border border-white/10 rounded-xl text-sm text-white focus:border-primary/50 outline-none transition-colors"
                     />
                   </div>
@@ -1479,21 +1716,55 @@ export function Facturas() {
 
           <div className="flex justify-end gap-3">
             <Button variant="secondary" type="button" onClick={() => setShowNueva(false)}>Cancelar</Button>
-            <Button type="submit" size="lg" loading={creatingVenndelo}>
-              {creatingVenndelo ? 'Creando envío...' : 'Emitir Factura'}
+            <Button type="submit" size="lg" loading={submitting || creatingVenndelo} disabled={submitting || creatingVenndelo}>
+              {creatingVenndelo ? 'Creando envío...' : submitting ? 'Emitiendo...' : 'Emitir Factura'}
             </Button>
           </div>
         </form>
       </Modal>
 
       {showAnular && (
-        <Modal show={!!showAnular} onClose={() => setShowAnular(null)} title="Anular Factura" size="md">
+        <Modal show={!!showAnular} onClose={cerrarAnular} title="Anular Factura" size="md">
           <div className="space-y-4">
             <p className="text-white/60">¿Deseas anular la factura <strong>{showAnular.numero}</strong>? Esta acción es irreversible.</p>
+            {showAnular.tipo_pedido === 'nacional' && showAnular.venndelo_order_id && !anularError && (
+              <p className="text-xs text-white/50">Primero se cancelará el pedido en Venndelo; la factura solo se anula si Venndelo confirma la cancelación.</p>
+            )}
             <Input label="Motivo de Anulación" value={motivoAnulacion} onChange={e => setMotivoAnulacion(e.target.value)} required />
+            {anularError && (
+              <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300 leading-relaxed">
+                ⚠️ {anularError}
+              </div>
+            )}
             <div className="flex justify-end gap-3 pt-4">
-              <Button variant="secondary" onClick={() => setShowAnular(null)}>Salir</Button>
-              <Button variant="danger" onClick={handleAnular}>Confirmar Anulación</Button>
+              <Button variant="secondary" onClick={cerrarAnular} disabled={anulando}>Salir</Button>
+              <Button variant="danger" onClick={handleAnular} loading={anulando}>
+                {anularError ? 'Anular de todas formas' : 'Confirmar Anulación'}
+              </Button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {confirmarReintento && (
+        <Modal show={!!confirmarReintento} onClose={() => setConfirmarReintento(null)} title="Crear pedido en Venndelo" size="md">
+          <div className="space-y-4">
+            <p className="text-white/70 text-sm leading-relaxed">
+              Antes de crear el pedido de la factura <strong>{confirmarReintento.numero}</strong>, revisa en el panel de Venndelo que no exista ya:
+              un intento anterior pudo haberlo creado aunque la app mostró un error. Si existe, no lo crees de nuevo (se duplicaría el envío y el cobro).
+            </p>
+            <div className="flex justify-end gap-3 pt-2">
+              <Button variant="secondary" onClick={() => setConfirmarReintento(null)}>Cancelar</Button>
+              <Button
+                onClick={() => {
+                  const factura = confirmarReintento;
+                  setConfirmarReintento(null);
+                  handleCrearPedidoPendiente(factura);
+                }}
+                disabled={creatingVenndelo}
+              >
+                Ya revisé, crear pedido
+              </Button>
             </div>
           </div>
         </Modal>

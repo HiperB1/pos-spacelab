@@ -8,6 +8,7 @@ import {
   validarOrigenEnCiudades,
   descuentosVenndelo,
   saldoContraEntrega,
+  validarMontosPedidoVenndelo,
   type CiudadVenndelo,
   ERROR_CIUDAD_ORIGEN,
   type OrderItemInput,
@@ -40,12 +41,13 @@ describe('distribuirDescuento', () => {
       expect(totalCOD(r)).toBe(295000);
     });
 
-    it('descuento >= subtotal no se aplica (evita precios negativos)', () => {
+    it('descuento >= subtotal no se puede repartir y bloquea el pedido (no se envían precios llenos)', () => {
       const items = [item(50000, 1)];
       const r = distribuirDescuento(items, 50000);
       expect(r.aplicaDescuento).toBe(false);
-      expect(r.ajusteResiduo).toBe(0);
-      expect(totalCOD(r)).toBe(50000);
+      // createOrder no debe mandar estos precios llenos: la validación lo rechaza antes.
+      expect(validarMontosPedidoVenndelo(items, 50000)).toMatch(/menor al subtotal/);
+      expect(validarMontosPedidoVenndelo(items, 60000)).toMatch(/menor al subtotal/);
     });
 
     it('descuento negativo se ignora', () => {
