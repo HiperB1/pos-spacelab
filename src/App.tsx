@@ -10,7 +10,7 @@ import { HistorialInventario } from './pages/HistorialInventario';
 import { ConfiguracionPage } from './pages/Configuracion';
 import { Cotizaciones } from './pages/Cotizaciones';
 import { NotasCredito } from './pages/NotasCredito';
-import { initDatabase, getConfiguracion } from './lib/database';
+import { initDatabase, getConfiguracion, recargarSiCambio } from './lib/database';
 import { sincronizarProductosVenndelo, shouldAutoSync } from './lib/venndelo';
 import { Toaster, toast } from 'sonner';
 import { NavigationProvider, useNavigation } from './context/NavigationContext';
@@ -101,6 +101,21 @@ function AppContent() {
     
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
+  // Otra ventana guardó cambios (`storage` solo llega a las demás ventanas). La capa de datos
+  // ya los toma antes de escribir; aquí se avisa porque lo que se ve en pantalla quedó viejo.
+  useEffect(() => {
+    const handleStorage = () => {
+      if (!recargarSiCambio()) return;
+      toast.warning('Space Lab está abierto en otra ventana y allí se guardaron cambios. Cierra una de las dos.', {
+        id: 'otra-ventana',
+        duration: Infinity,
+        action: { label: 'Actualizar', onClick: () => window.location.reload() },
+      });
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
   }, []);
 
   if (loading) {

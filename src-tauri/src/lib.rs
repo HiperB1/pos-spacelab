@@ -1,4 +1,5 @@
 use std::fs;
+use tauri::Manager;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 #[tauri::command]
@@ -66,6 +67,15 @@ async fn save_file(filename: String, subfolder: String, data: String) -> Result<
 pub fn run() {
     eprintln!("[RUST] Starting Tauri application...");
     tauri::Builder::default()
+        // Debe ser el primer plugin. Si la app ya está abierta, la segunda apertura termina
+        // aquí y se enfoca la ventana existente: dos ventanas se pisarían los datos.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())

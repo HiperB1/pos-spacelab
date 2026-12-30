@@ -120,6 +120,23 @@ function deshacer() {
   }
 }
 
+/**
+ * Si otra ventana guardó desde la última vez, toma sus datos antes de operar: así no se
+ * sobrescriben sus cambios ni se repiten números. Devuelve si había algo nuevo.
+ */
+export function recargarSiCambio(): boolean {
+  const raw = localStorage.getItem(CLAVE_DB);
+  if (!raw || raw === ultimoGuardado) return false;
+  try {
+    JSON.parse(raw);
+  } catch {
+    return false; // texto dañado: se conserva lo que hay en memoria
+  }
+  store = leerStore(raw);
+  ultimoGuardado = raw;
+  return true;
+}
+
 let enCurso = false;
 let hayCambios = false;
 
@@ -131,6 +148,7 @@ let hayCambios = false;
  */
 export function enTransaccion<T>(operacion: () => T): T {
   if (enCurso) return operacion();
+  recargarSiCambio();
   enCurso = true;
   hayCambios = false;
   try {
@@ -481,10 +499,19 @@ export function getFactura(id: string): any {
   return { ...f, items: store.factura_items.filter(i => i.factura_id === id) };
 }
 
+/** Consecutivo de la próxima factura. Salta los que ya existan para no repetir un número. */
+function siguienteConsecutivo(): { consecutivo: number; numero: string } {
+  const { prefijo, siguiente_numero } = store.configuracion;
+  const usados = new Set(store.facturas.map(f => f.numero));
+  let consecutivo = siguiente_numero;
+  const formatear = () => `${prefijo}${consecutivo.toString().padStart(5, '0')}`;
+  while (usados.has(formatear())) consecutivo++;
+  return { consecutivo, numero: formatear() };
+}
+
 export const createFactura = transaccion(function createFactura(data: any): any {
   const id = crypto.randomUUID();
-  const prefijo = store.configuracion.prefijo;
-  const numero = `${prefijo}${store.configuracion.siguiente_numero.toString().padStart(5, '0')}`;
+  const { consecutivo, numero } = siguienteConsecutivo();
   
   for (const i of data.items || []) {
     if (!Number.isInteger(i.quantidade) || i.quantidade < 1) {
@@ -566,7 +593,7 @@ export const createFactura = transaccion(function createFactura(data: any): any 
     }
   }
 
-  store.configuracion.siguiente_numero++;
+  store.configuracion.siguiente_numero = consecutivo + 1;
   save();
   
   return { ...factura, items };
@@ -673,9 +700,7 @@ export const anularFactura = transaccion(function anularFactura(id: string, moti
 });
 
 export function getSiguienteNumero(): string {
-  const prefijo = store.configuracion.prefijo;
-  const numero = store.configuracion.siguiente_numero.toString().padStart(5, '0');
-  return `${prefijo}${numero}`;
+  return siguienteConsecutivo().numero;
 }
 
 export function getStockMinimo(): { tipo: string; id: string; nome: string; quantidade: number; stock_minimo: number }[] {
