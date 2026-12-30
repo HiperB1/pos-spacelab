@@ -1,4 +1,4 @@
-import { calcularSaldo, esFacturaAdeudada, estadoFacturas } from './abonos';
+import { calcularSaldo, esFacturaAdeudada, estadoFacturas, motivoNoBorrarDomiciliario } from './abonos';
 import { descartarDomicilios } from './despacho';
 import type { Cliente, MateriaPrima, Subproducto, Produto, Combo, Factura, FacturaItem, Configuracion, Domiciliario, Cotizacion, CotizacionItem, NotaCredito, NotaCreditoItem, Abono } from './types';
 
@@ -772,9 +772,21 @@ export const updateDomiciliario = transaccion(function updateDomiciliario(id: st
   }
 });
 
+/** Por qué no se puede borrar el domiciliario, o null si no tiene nada pendiente. */
+export function getMotivoNoBorrarDomiciliario(id: string): string | null {
+  return motivoNoBorrarDomiciliario(id, store.facturas || [], store.abonos || []);
+}
+
+/**
+ * Borrado lógico: deja de aparecer para despachar, pero se conservan el domiciliario y su
+ * historial, y se puede reactivar. Lanza si tiene dinero o pedidos pendientes.
+ */
 export const deleteDomiciliario = transaccion(function deleteDomiciliario(id: string): void {
-  store.domiciliarios = store.domiciliarios.filter(d => d.id !== id);
-  save();
+  const domi = store.domiciliarios.find(d => d.id === id);
+  if (!domi) return;
+  const motivo = getMotivoNoBorrarDomiciliario(id);
+  if (motivo) throw new Error(`No se puede borrar a ${domi.nome}: ${motivo}.`);
+  updateDomiciliario(id, { activo: false });
 });
 
 export const despacharFactura = transaccion(function despacharFactura(id: string, domiciliarioId: string): void {
@@ -782,6 +794,7 @@ export const despacharFactura = transaccion(function despacharFactura(id: string
   const dObj = store.domiciliarios.find(d => d.id === domiciliarioId);
   
   if (fIdx >= 0 && dObj) {
+    if (dObj.activo === false) throw new Error(`${dObj.nome} ya no está activo. Elige otro mensajero.`);
     store.facturas[fIdx] = {
       ...store.facturas[fIdx],
       estado_entrega: 'en_despacho',
@@ -816,7 +829,7 @@ export function getSaldosDomiciliarios(): { domiciliario: Domiciliario; saldoPen
   const facturas = store.facturas || [];
   const abonos = store.abonos || [];
   
-  return domiciliarios.filter(d => d.activo).map(domi => {
+  return domiciliarios.filter(d => d.activo !== false).map(domi => {
     const facturasDomi = facturas.filter(f => esFacturaAdeudada(f, domi.id));
     const abonosDomi = abonos.filter(a => a.domiciliario_id === domi.id);
     return {
