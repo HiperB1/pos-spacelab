@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useRef } from 'react';
 import { getFacturas, getDomiciliarios, addDomiciliario, despacharFactura, deleteDomiciliario, getSaldosDomiciliarios, getFacturasDomiciliario, registrarAbono, getAbonosDomiciliario, descartarDomiciliosPendientes } from '../lib/database';
 import { calcularSaldo, calcularExcedente, estadoFacturas, montoSeleccion, construirAbonoPorFacturas, validarAbonoManual } from '../lib/abonos';
 import { esDomicilioPendiente, domiciliosPendientes } from '../lib/despacho';
@@ -10,6 +10,7 @@ import { Input } from '../components/ui/Input';
 import { Badge } from '../components/ui/Badge';
 import { DataTable, DataTableColumn } from '../components/ui/DataTable';
 import { toast } from '../lib/toast';
+import { prepararImagen, LIMITE_COMPROBANTE } from '../lib/imagenes';
 import { 
   Truck, 
   Package, 
@@ -48,6 +49,9 @@ export function Pedidos() {
   // Abono manual que supera el saldo, esperando confirmación.
   const [abonoExcedido, setAbonoExcedido] = useState<{ abono: Omit<Abono, 'id'>; exceso: number } | null>(null);
   const [showLimpiar, setShowLimpiar] = useState(false);
+  const [procesandoImagen, setProcesandoImagen] = useState(false);
+  // Descarta el resultado si mientras tanto se cerró el modal o se eligió otra imagen.
+  const imagenEnCursoRef = useRef(0);
 
   const facturas = useMemo(() => getFacturas(), [showDispatchModal, refreshTrigger]);
   const domiciliarios = useMemo(() => getDomiciliarios(), [showDomiManager, showDispatchModal]);
@@ -63,6 +67,8 @@ export function Pedidos() {
   const pendientesDespacho = useMemo(() => domiciliosPendientes(facturas), [facturas]);
 
   const cerrarAbonoModal = () => {
+    imagenEnCursoRef.current++;
+    setProcesandoImagen(false);
     setShowAbonoModal(null);
     setSeleccion(new Set());
     setAbonoData({ monto: '', nota: '', comprobante: '' });
@@ -122,6 +128,26 @@ export function Pedidos() {
       return;
     }
     guardarAbono(abono);
+  };
+
+  const handleComprobante = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file) return;
+    const turno = ++imagenEnCursoRef.current;
+    setProcesandoImagen(true);
+    try {
+      const comprobante = await prepararImagen(file, LIMITE_COMPROBANTE);
+      if (turno !== imagenEnCursoRef.current) return;
+      setAbonoData(prev => ({ ...prev, comprobante }));
+    } catch (error) {
+      if (turno !== imagenEnCursoRef.current) return;
+      input.value = '';
+      setAbonoData(prev => ({ ...prev, comprobante: '' }));
+      toast.error(`No se adjuntó el comprobante. ${(error as Error).message}`);
+    } finally {
+      if (turno === imagenEnCursoRef.current) setProcesandoImagen(false);
+    }
   };
 
   const handleLimpiarPendientes = () => {
@@ -570,16 +596,7 @@ export function Pedidos() {
                   <input
                     type="file"
                     accept="image/*"
-                    onChange={e => {
-                      const file = e.target.files?.[0];
-                      if (file) {
-                        const reader = new FileReader();
-                        reader.onloadend = () => {
-                          setAbonoData(prev => ({...prev, comprobante: reader.result as string}));
-                        };
-                        reader.readAsDataURL(file);
-                      }
-                    }}
+                    onChange={handleComprobante}
                     className="w-full text-sm text-white/40 file:mr-4 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-sm file:font-semibold file:bg-indigo-500/20 file:text-indigo-400 hover:file:bg-indigo-500/30"
                   />
                   {abonoData.comprobante && (
@@ -601,7 +618,7 @@ export function Pedidos() {
                       Quitar selección
                     </Button>
                   )}
-                  <Button type="submit" className="flex-1">
+                  <Button type="submit" className="flex-1" disabled={procesandoImagen}>
                     <DollarSign className="w-4 h-4 mr-2" /> Guardar abono
                   </Button>
                 </div>

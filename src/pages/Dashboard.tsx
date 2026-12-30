@@ -11,6 +11,7 @@ import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { getFacturas, getClientes, getSubproductos, getProdutos, getMateriasPrimas, getConfiguracion } from '../lib/database';
 import { calcularResumenVentas, ventasPorMes } from '../lib/ventas';
+import { guardarPreferencia } from '../lib/preferencias';
 import { useNavigation } from '../context/NavigationContext';
 import { toast } from 'sonner';
 
@@ -156,7 +157,7 @@ export function Dashboard() {
           description: `Se han superado los ${formatCurrency(stats.metaDiaria)} en ventas hoy. ¡Excelente trabajo!`,
           duration: 6000,
         });
-        localStorage.setItem('last_goal_notification', hoy);
+        guardarPreferencia('last_goal_notification', hoy);
       }
     }
   }, [stats.ventaHoy, stats.metaDiaria, loading]);

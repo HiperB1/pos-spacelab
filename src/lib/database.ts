@@ -53,34 +53,124 @@ const defaultData: DataStore = {
 let store: DataStore = JSON.parse(JSON.stringify(defaultData));
 let initialized = false;
 
+const CLAVE_DB = 'dg_facturacion_db';
+const CLAVE_RESERVA = 'dg_reserva_espacio';
+const TAMANO_RESERVA = 8 * 1024;
+
+/** Texto tal como quedó en disco la última vez que se leyó o se guardó con éxito. */
+let ultimoGuardado: string | null = null;
+
+/** No se pudo escribir en el almacenamiento: la operación no quedó registrada. */
+export class ErrorGuardado extends Error {
+  constructor(causa?: unknown) {
+    super('No se guardó: el almacenamiento está lleno o no disponible. La operación no quedó registrada.');
+    this.name = 'ErrorGuardado';
+    console.error('[database] Error al guardar en localStorage:', causa);
+  }
+}
+
+function emitir(evento: 'db-save-error' | 'db-save-ok') {
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(evento));
+}
+
+function leerStore(raw: string | null): DataStore {
+  const base: DataStore = JSON.parse(JSON.stringify(defaultData));
+  if (!raw) return base;
+  try {
+    // defaultData spread primero para garantizar que colecciones nuevas aparezcan
+    // aunque el JSON guardado sea de una versión anterior que no las tenía
+    return { ...base, ...JSON.parse(raw) };
+  } catch {
+    return base;
+  }
+}
+
 export async function initDatabase(): Promise<void> {
   if (initialized) return;
-  const saved = localStorage.getItem('dg_facturacion_db');
-  if (saved) {
-    try {
-      const loaded = JSON.parse(saved);
-      // defaultData spread primero para garantizar que colecciones nuevas aparezcan
-      // aunque el JSON guardado sea de una versión anterior que no las tenía
-      store = { ...JSON.parse(JSON.stringify(defaultData)), ...loaded };
-    } catch {
-      store = JSON.parse(JSON.stringify(defaultData));
-    }
-  }
+  liberarReserva(); // pudo quedar si la app se cerró en medio de un pedido
+  ultimoGuardado = localStorage.getItem(CLAVE_DB);
+  store = leerStore(ultimoGuardado);
   initialized = true;
 }
 
-function save() {
+/** Escribe en disco o lanza ErrorGuardado (y avisa a la UI con un aviso fijo). */
+function escribir(datos: DataStore) {
+  const raw = JSON.stringify(datos);
   try {
-    localStorage.setItem('dg_facturacion_db', JSON.stringify(store));
+    localStorage.setItem(CLAVE_DB, raw);
   } catch (e) {
-    // Fallo de persistencia (cuota excedida / almacenamiento no disponible).
-    // Antes se ignoraba en silencio: el usuario seguía operando creyendo que
-    // sus datos quedaban guardados. Lo registramos y notificamos a la UI.
-    console.error('[database] Error al guardar en localStorage:', e);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('db-save-error', { detail: e }));
+    emitir('db-save-error');
+    throw new ErrorGuardado(e);
+  }
+  ultimoGuardado = raw;
+  emitir('db-save-ok');
+}
+
+/** Devuelve la memoria a lo que hay en disco, sin cambiar los arreglos que la UI ya tenga. */
+function deshacer() {
+  const previo = leerStore(ultimoGuardado) as Record<string, any>;
+  const actual = store as Record<string, any>;
+  for (const clave of Object.keys(previo)) {
+    if (Array.isArray(actual[clave]) && Array.isArray(previo[clave])) {
+      actual[clave].length = 0;
+      for (const fila of previo[clave]) actual[clave].push(fila);
+    } else {
+      actual[clave] = previo[clave];
     }
   }
+}
+
+let enCurso = false;
+let hayCambios = false;
+
+/**
+ * Ejecuta una operación completa con un solo guardado al final. Si algo falla (una
+ * validación o la escritura), la memoria vuelve al estado anterior y el error sube al
+ * llamador, así nunca se llega al mensaje de éxito. Las llamadas anidadas se suman a la
+ * operación externa.
+ */
+export function enTransaccion<T>(operacion: () => T): T {
+  if (enCurso) return operacion();
+  enCurso = true;
+  hayCambios = false;
+  try {
+    const resultado = operacion();
+    if (hayCambios) escribir(store);
+    return resultado;
+  } catch (e) {
+    deshacer();
+    throw e;
+  } finally {
+    enCurso = false;
+  }
+}
+
+function transaccion<A extends unknown[], R>(fn: (...args: A) => R): (...args: A) => R {
+  return (...args) => enTransaccion(() => fn(...args));
+}
+
+/** Marca que la operación en curso cambió datos; se escriben al terminar la transacción. */
+function save() {
+  hayCambios = true;
+}
+
+/**
+ * Aparta espacio antes de crear o cancelar algo en Venndelo, para que después quepa el
+ * registro local. Lanza ErrorGuardado si no hay espacio. Siempre se libera con liberarReserva().
+ */
+export function reservarEspacio(): void {
+  try {
+    localStorage.setItem(CLAVE_RESERVA, 'x'.repeat(TAMANO_RESERVA));
+  } catch (e) {
+    emitir('db-save-error');
+    throw new ErrorGuardado(e);
+  }
+}
+
+export function liberarReserva(): void {
+  try {
+    localStorage.removeItem(CLAVE_RESERVA);
+  } catch { /* almacenamiento no disponible: no hay nada que liberar */ }
 }
 
 /**
@@ -114,8 +204,8 @@ export function replaceStore(data: Partial<DataStore>): void {
       return f;
     });
   }
+  escribir(merged); // primero el disco: si no cabe, la memoria no cambia
   store = merged;
-  localStorage.setItem('dg_facturacion_db', JSON.stringify(store));
   initialized = true;
 }
 
@@ -123,10 +213,10 @@ export function getConfiguracion(): Configuracion {
   return store.configuracion;
 }
 
-export function updateConfiguracion(data: Partial<Configuracion>) {
+export const updateConfiguracion = transaccion(function updateConfiguracion(data: Partial<Configuracion>) {
   store.configuracion = { ...store.configuracion, ...data };
   save();
-}
+});
 
 export function getClientes(): Cliente[] {
   return store.clientes;
@@ -136,51 +226,51 @@ export function getCliente(id: string): Cliente | undefined {
   return store.clientes.find(c => c.id === id);
 }
 
-export function addCliente(data: Omit<Cliente, 'id'>): Cliente {
+export const addCliente = transaccion(function addCliente(data: Omit<Cliente, 'id'>): Cliente {
   const id = crypto.randomUUID();
   const cliente: Cliente = { ...data, id };
   store.clientes.push(cliente);
   save();
   return cliente;
-}
+});
 
-export function updateCliente(id: string, data: Partial<Cliente>): void {
+export const updateCliente = transaccion(function updateCliente(id: string, data: Partial<Cliente>): void {
   const idx = store.clientes.findIndex(c => c.id === id);
   if (idx >= 0) {
     store.clientes[idx] = { ...store.clientes[idx], ...data };
     save();
   }
-}
+});
 
-export function deleteCliente(id: string): void {
+export const deleteCliente = transaccion(function deleteCliente(id: string): void {
   store.clientes = store.clientes.filter(c => c.id !== id);
   save();
-}
+});
 
 export function getMateriasPrimas(): MateriaPrima[] {
   return store.materias_primas;
 }
 
-export function addMateriaPrima(data: Omit<MateriaPrima, 'id'>): MateriaPrima {
+export const addMateriaPrima = transaccion(function addMateriaPrima(data: Omit<MateriaPrima, 'id'>): MateriaPrima {
   const id = crypto.randomUUID();
   const item: MateriaPrima = { ...data, id };
   store.materias_primas.push(item);
   save();
   return item;
-}
+});
 
-export function updateMateriaPrima(id: string, data: Partial<MateriaPrima>): void {
+export const updateMateriaPrima = transaccion(function updateMateriaPrima(id: string, data: Partial<MateriaPrima>): void {
   const idx = store.materias_primas.findIndex(m => m.id === id);
   if (idx >= 0) {
     store.materias_primas[idx] = { ...store.materias_primas[idx], ...data };
     save();
   }
-}
+});
 
-export function deleteMateriaPrima(id: string): void {
+export const deleteMateriaPrima = transaccion(function deleteMateriaPrima(id: string): void {
   store.materias_primas = store.materias_primas.filter(m => m.id !== id);
   save();
-}
+});
 
 export function getSubproductos(): Subproducto[] {
   return store.subproductos;
@@ -190,26 +280,26 @@ export function getSubproduto(id: string): Subproducto | undefined {
   return store.subproductos.find(s => s.id === id);
 }
 
-export function addSubproduto(data: Omit<Subproducto, 'id'>): Subproducto {
+export const addSubproduto = transaccion(function addSubproduto(data: Omit<Subproducto, 'id'>): Subproducto {
   const id = crypto.randomUUID();
   const item: Subproducto = { ...data, id };
   store.subproductos.push(item);
   save();
   return item;
-}
+});
 
-export function updateSubproduto(id: string, data: Partial<Subproducto>): void {
+export const updateSubproduto = transaccion(function updateSubproduto(id: string, data: Partial<Subproducto>): void {
   const idx = store.subproductos.findIndex(s => s.id === id);
   if (idx >= 0) {
     store.subproductos[idx] = { ...store.subproductos[idx], ...data };
     save();
   }
-}
+});
 
-export function deleteSubproduto(id: string): void {
+export const deleteSubproduto = transaccion(function deleteSubproduto(id: string): void {
   store.subproductos = store.subproductos.filter(s => s.id !== id);
   save();
-}
+});
 
 export function getProdutos(): Produto[] {
   return store.productos;
@@ -219,27 +309,27 @@ export function getProduto(id: string): Produto | undefined {
   return store.productos.find(p => p.id === id);
 }
 
-export function addProduto(data: Omit<Produto, 'id'>): Produto {
+export const addProduto = transaccion(function addProduto(data: Omit<Produto, 'id'>): Produto {
   const id = crypto.randomUUID();
   const item: Produto = { ...data, id };
   store.productos.push(item);
   save();
   return item;
-}
+});
 
-export function updateProductRow(id: string, data: Partial<Produto>): void {
+export const updateProductRow = transaccion(function updateProductRow(id: string, data: Partial<Produto>): void {
   const idx = store.productos.findIndex(p => p.id === id);
   if (idx >= 0) {
     store.productos[idx] = { ...store.productos[idx], ...data };
     save();
   }
-}
+});
 
-export function deleteProductRow(id: string): void {
+export const deleteProductRow = transaccion(function deleteProductRow(id: string): void {
   store.productos = store.productos.filter(p => p.id !== id);
   store.producto_componentes = store.producto_componentes.filter(c => c.produto_id !== id);
   save();
-}
+});
 
 // Por default filtra inactivos: solo InventarioCombos necesita ver todos (includeInactive=true)
 export function getCombos(includeInactive = false): Combo[] {
@@ -251,38 +341,38 @@ export function getCombo(id: string): Combo | undefined {
   return store.combos.find(c => c.id === id);
 }
 
-export function addCombo(data: Omit<Combo, 'id' | 'created_at'>): Combo {
+export const addCombo = transaccion(function addCombo(data: Omit<Combo, 'id' | 'created_at'>): Combo {
   const id = crypto.randomUUID();
   const item: Combo = { ...data, id, created_at: new Date().toISOString() };
   store.combos.push(item);
   save();
   return item;
-}
+});
 
-export function updateCombo(id: string, data: Partial<Combo>): void {
+export const updateCombo = transaccion(function updateCombo(id: string, data: Partial<Combo>): void {
   const idx = store.combos.findIndex(c => c.id === id);
   if (idx >= 0) {
     store.combos[idx] = { ...store.combos[idx], ...data };
     save();
   }
-}
+});
 
 // Soft delete: se preserva para mantener integridad de facturas históricas que lo referencian
-export function deleteCombo(id: string): void {
+export const deleteCombo = transaccion(function deleteCombo(id: string): void {
   const idx = store.combos.findIndex(c => c.id === id);
   if (idx >= 0) {
     store.combos[idx].activo = false;
     save();
   }
-}
+});
 
-export function adjustComboStock(id: string, cantidad: number): void {
+export const adjustComboStock = transaccion(function adjustComboStock(id: string, cantidad: number): void {
   const idx = store.combos.findIndex(c => c.id === id);
   if (idx >= 0) {
     store.combos[idx].quantidade_stock = Math.max(0, store.combos[idx].quantidade_stock + cantidad);
     save();
   }
-}
+});
 
 export function getComponentes(produtoId: string): any[] {
   return store.producto_componentes
@@ -299,7 +389,7 @@ export function getComponentes(produtoId: string): any[] {
     });
 }
 
-export function addComponente(produtoId: string, subprodutoId: string, quantidade: number): void {
+export const addComponente = transaccion(function addComponente(produtoId: string, subprodutoId: string, quantidade: number): void {
   store.producto_componentes.push({
     id: crypto.randomUUID(),
     produto_id: produtoId,
@@ -307,16 +397,16 @@ export function addComponente(produtoId: string, subprodutoId: string, quantidad
     quantidade_necesaria: quantidade
   });
   save();
-}
+});
 
-export function removeComponente(id: string): void {
+export const removeComponente = transaccion(function removeComponente(id: string): void {
   store.producto_componentes = store.producto_componentes.filter(c => c.id !== id);
   save();
-}
+});
 
 // Retorna false (sin lanzar error) cuando el stock quedaría negativo;
 // el caller muestra el mensaje al usuario
-export function adjustSubproductoStock(id: string, amount: number): boolean {
+export const adjustSubproductoStock = transaccion(function adjustSubproductoStock(id: string, amount: number): boolean {
   const idx = store.subproductos.findIndex(s => s.id === id);
   if (idx >= 0) {
     if (store.subproductos[idx].quantidade + amount < 0) return false;
@@ -325,9 +415,9 @@ export function adjustSubproductoStock(id: string, amount: number): boolean {
     return true;
   }
   return false;
-}
+});
 
-export function adjustProdutoStock(id: string, amount: number): boolean {
+export const adjustProdutoStock = transaccion(function adjustProdutoStock(id: string, amount: number): boolean {
   const idx = store.productos.findIndex(p => p.id === id);
   if (idx >= 0) {
     if ((store.productos[idx].quantidade_stock || 0) + amount < 0) return false;
@@ -336,9 +426,9 @@ export function adjustProdutoStock(id: string, amount: number): boolean {
     return true;
   }
   return false;
-}
+});
 
-export function assembleProduto(produtoId: string, cantidad: number): { success: boolean; message: string } {
+export const assembleProduto = transaccion(function assembleProduto(produtoId: string, cantidad: number): { success: boolean; message: string } {
   const componentes = getComponentes(produtoId);
   
   // Check if enough stock
@@ -357,9 +447,9 @@ export function assembleProduto(produtoId: string, cantidad: number): { success:
   adjustProdutoStock(produtoId, cantidad);
   
   return { success: true, message: `Ensamblado(s) ${cantidad} unidad(es) correctamente` };
-}
+});
 
-export function disassembleProduto(produtoId: string, cantidad: number): { success: boolean; message: string } {
+export const disassembleProduto = transaccion(function disassembleProduto(produtoId: string, cantidad: number): { success: boolean; message: string } {
   const p = getProduto(produtoId);
   if (!p || (p.quantidade_stock || 0) < cantidad) {
     return { success: false, message: 'No hay suficiente stock del producto' };
@@ -376,7 +466,7 @@ export function disassembleProduto(produtoId: string, cantidad: number): { succe
   adjustProdutoStock(produtoId, -cantidad);
   
   return { success: true, message: `Desarmado(s) ${cantidad} unidad(es) correctamente` };
-}
+});
 
 export function getFacturas(): any[] {
   return store.facturas.map(f => ({
@@ -391,7 +481,7 @@ export function getFactura(id: string): any {
   return { ...f, items: store.factura_items.filter(i => i.factura_id === id) };
 }
 
-export function createFactura(data: any): any {
+export const createFactura = transaccion(function createFactura(data: any): any {
   const id = crypto.randomUUID();
   const prefijo = store.configuracion.prefijo;
   const numero = `${prefijo}${store.configuracion.siguiente_numero.toString().padStart(5, '0')}`;
@@ -480,9 +570,9 @@ export function createFactura(data: any): any {
   save();
   
   return { ...factura, items };
-}
+});
 
-export function updateFacturaVenndelo(
+export const updateFacturaVenndelo = transaccion(function updateFacturaVenndelo(
   facturaId: string,
   data: {
     venndeloOrderId: string;
@@ -528,13 +618,13 @@ export function updateFacturaVenndelo(
   } else {
     console.warn('[database] updateFacturaVenndelo: factura NO encontrada', { facturaId });
   }
-}
+});
 
 /**
  * Quita el vínculo con un pedido Venndelo (p. ej. una factura activa quedó ligada a un
  * pedido cancelado ajeno) para poder crearle uno nuevo.
  */
-export function desvincularPedidoVenndelo(facturaId: string): void {
+export const desvincularPedidoVenndelo = transaccion(function desvincularPedidoVenndelo(facturaId: string): void {
   const idx = store.facturas.findIndex(f => f.id === facturaId);
   if (idx < 0) return;
   const {
@@ -544,9 +634,9 @@ export function desvincularPedidoVenndelo(facturaId: string): void {
   console.log('[database] desvincularPedidoVenndelo', { facturaId, venndelo_order_id });
   store.facturas[idx] = resto;
   save();
-}
+});
 
-export function anularFactura(id: string, motivo: string): void {
+export const anularFactura = transaccion(function anularFactura(id: string, motivo: string): void {
   const idx = store.facturas.findIndex(f => f.id === id);
   if (idx >= 0) {
     // Guarda anti doble-anulación: revertir el stock dos veces inflaría el
@@ -580,7 +670,7 @@ export function anularFactura(id: string, motivo: string): void {
     };
     save();
   }
-}
+});
 
 export function getSiguienteNumero(): string {
   const prefijo = store.configuracion.prefijo;
@@ -640,29 +730,29 @@ export function getDomiciliarios(): Domiciliario[] {
   return store.domiciliarios || [];
 }
 
-export function addDomiciliario(data: Omit<Domiciliario, 'id'>): Domiciliario {
+export const addDomiciliario = transaccion(function addDomiciliario(data: Omit<Domiciliario, 'id'>): Domiciliario {
   const id = crypto.randomUUID();
   const domi: Domiciliario = { ...data, id };
   if (!store.domiciliarios) store.domiciliarios = [];
   store.domiciliarios.push(domi);
   save();
   return domi;
-}
+});
 
-export function updateDomiciliario(id: string, data: Partial<Domiciliario>): void {
+export const updateDomiciliario = transaccion(function updateDomiciliario(id: string, data: Partial<Domiciliario>): void {
   const idx = store.domiciliarios.findIndex(d => d.id === id);
   if (idx >= 0) {
     store.domiciliarios[idx] = { ...store.domiciliarios[idx], ...data };
     save();
   }
-}
+});
 
-export function deleteDomiciliario(id: string): void {
+export const deleteDomiciliario = transaccion(function deleteDomiciliario(id: string): void {
   store.domiciliarios = store.domiciliarios.filter(d => d.id !== id);
   save();
-}
+});
 
-export function despacharFactura(id: string, domiciliarioId: string): void {
+export const despacharFactura = transaccion(function despacharFactura(id: string, domiciliarioId: string): void {
   const fIdx = store.facturas.findIndex(f => f.id === id);
   const dObj = store.domiciliarios.find(d => d.id === domiciliarioId);
   
@@ -676,9 +766,9 @@ export function despacharFactura(id: string, domiciliarioId: string): void {
     };
     save();
   }
-}
+});
 
-export function actualizarEstadoEntrega(id: string, nuevoEstado: string): void {
+export const actualizarEstadoEntrega = transaccion(function actualizarEstadoEntrega(id: string, nuevoEstado: string): void {
   const fIdx = store.facturas.findIndex(f => f.id === id);
   
   if (fIdx >= 0) {
@@ -694,7 +784,7 @@ export function actualizarEstadoEntrega(id: string, nuevoEstado: string): void {
     };
     save();
   }
-}
+});
 
 export function getSaldosDomiciliarios(): { domiciliario: Domiciliario; saldoPendiente: number; facturasPendientes: number }[] {
   const domiciliarios = store.domiciliarios || [];
@@ -721,7 +811,7 @@ export function getFacturasDomiciliario(domiciliarioId: string): Factura[] {
  * Guarda un abono. Si trae `factura_ids`, esas facturas quedan marcadas como pagadas.
  * Todo se escribe en un solo save().
  */
-export function registrarAbono(data: Omit<Abono, 'id'>): Abono {
+export const registrarAbono = transaccion(function registrarAbono(data: Omit<Abono, 'id'>): Abono {
   const abono: Abono = { ...data, id: crypto.randomUUID() };
   if (!store.abonos) store.abonos = [];
   store.abonos.push(abono);
@@ -731,20 +821,20 @@ export function registrarAbono(data: Omit<Abono, 'id'>): Abono {
   }
   save();
   return abono;
-}
+});
 
 /**
  * Quita de la lista de despacho los domicilios pendientes (estado_entrega → 'descartado').
  * No anula facturas, no toca stock ni Venndelo. Devuelve cuántos se quitaron.
  */
-export function descartarDomiciliosPendientes(ids?: string[]): number {
+export const descartarDomiciliosPendientes = transaccion(function descartarDomiciliosPendientes(ids?: string[]): number {
   const { facturas, descartados } = descartarDomicilios(store.facturas, new Date().toISOString(), ids);
   if (descartados > 0) {
     store.facturas = facturas;
     save();
   }
   return descartados;
-}
+});
 
 export function getAbonosDomiciliario(domiciliarioId: string): Abono[] {
   return (store.abonos || [])
@@ -771,7 +861,7 @@ export function getSiguienteNumeroCotizacion(): string {
   return `${prefijo}COT-${numero}`;
 }
 
-export function createCotizacion(data: any): any {
+export const createCotizacion = transaccion(function createCotizacion(data: any): any {
   const id = crypto.randomUUID();
   const prefijo = store.configuracion.prefijo;
   const numeroCot = (store.configuracion.siguiente_numero_cotizacion || 1).toString().padStart(5, '0');
@@ -825,21 +915,21 @@ export function createCotizacion(data: any): any {
   save();
   
   return { ...cotizacion, items };
-}
+});
 
-export function updateCotizacionEstado(id: string, estado: 'abierta' | 'aprobada' | 'rechazada' | 'vencida'): void {
+export const updateCotizacionEstado = transaccion(function updateCotizacionEstado(id: string, estado: 'abierta' | 'aprobada' | 'rechazada' | 'vencida'): void {
   const idx = store.cotizaciones.findIndex(c => c.id === id);
   if (idx >= 0) {
     store.cotizaciones[idx] = { ...store.cotizaciones[idx], estado };
     save();
   }
-}
+});
 
-export function deleteCotizacion(id: string): void {
+export const deleteCotizacion = transaccion(function deleteCotizacion(id: string): void {
   store.cotizaciones = store.cotizaciones.filter(c => c.id !== id);
   store.cotizacion_items = store.cotizacion_items.filter(i => i.cotizacion_id !== id);
   save();
-}
+});
 
 export function getNotasCredito(): any[] {
   return (store.notas_credito || []).map(nc => ({
@@ -860,7 +950,7 @@ export function getSiguienteNumeroNotaCredito(): string {
   return `${prefijo}NC-${numero}`;
 }
 
-export function createNotaCredito(data: any): any {
+export const createNotaCredito = transaccion(function createNotaCredito(data: any): any {
   const id = crypto.randomUUID();
   const prefijo = store.configuracion.prefijo;
   const numeroNC = (store.configuracion.siguiente_numero_nota_credito || 1).toString().padStart(5, '0');
@@ -905,13 +995,13 @@ export function createNotaCredito(data: any): any {
   save();
   
   return { ...notaCredito, items };
-}
+});
 
-export function deleteNotaCredito(id: string): void {
+export const deleteNotaCredito = transaccion(function deleteNotaCredito(id: string): void {
   store.notas_credito = store.notas_credito.filter(nc => nc.id !== id);
   store.nota_credito_items = store.nota_credito_items.filter(i => i.nota_credito_id !== id);
   save();
-}
+});
 
 export function getTransactionalCounts() {
   return {
@@ -923,26 +1013,7 @@ export function getTransactionalCounts() {
   };
 }
 
-export function resetTransactionalData(): void {
-  // Lee directo desde localStorage para no depender del estado en memoria
-  const raw = localStorage.getItem('dg_facturacion_db');
-  const current: DataStore = raw
-    ? { ...JSON.parse(JSON.stringify(defaultData)), ...JSON.parse(raw) }
-    : JSON.parse(JSON.stringify(defaultData));
-
-  current.facturas = [];
-  current.factura_items = [];
-  current.cotizaciones = [];
-  current.cotizacion_items = [];
-  current.notas_credito = [];
-  current.nota_credito_items = [];
-  current.abonos = [];
-  current.domiciliarios = [];
-  current.configuracion = { ...current.configuracion, siguiente_numero: 1 };
-
-  localStorage.setItem('dg_facturacion_db', JSON.stringify(current));
-
-  // Sincroniza el store en memoria también
+export const resetTransactionalData = transaccion(function resetTransactionalData(): void {
   store.facturas = [];
   store.factura_items = [];
   store.cotizaciones = [];
@@ -952,7 +1023,8 @@ export function resetTransactionalData(): void {
   store.abonos = [];
   store.domiciliarios = [];
   store.configuracion.siguiente_numero = 1;
-}
+  save();
+});
 
 // Force re-export
 export type { Cliente, MateriaPrima, Subproducto, Produto, Factura, FacturaItem, Configuracion, Domiciliario, Abono, Cotizacion, CotizacionItem, NotaCredito, NotaCreditoItem };

@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { getAllFacturas, getFacturaById, createFactura, getSiguienteNumero, anularFactura, getConfiguracion } from '../lib/facturas';
-import { getProdutos, getCombos, getClientes, updateFacturaVenndelo, desvincularPedidoVenndelo } from '../lib/database';
+import { getProdutos, getCombos, getClientes, updateFacturaVenndelo, desvincularPedidoVenndelo, anularFactura as anularFacturaDB, enTransaccion, reservarEspacio, liberarReserva } from '../lib/database';
 import { gerarPDFFactura, gerarPDFGuia } from '../lib/pdf';
 import { getCiudades, createOrder, createShipment, generateLabel, getOrder, cancelOrder, distribuirDescuento, saldoContraEntrega, reconciliarMontosFactura, type CreateOrderResult, type OrderItemInput } from '../lib/venndelo';
 import { cotizarEnvioSimple, type ItemEnvio } from '../lib/envio';
@@ -159,6 +159,13 @@ interface ItemFactura {
   ancho_cm?: number;
   largo_cm?: number;
 }
+
+/**
+ * Pedidos creados en Venndelo cuyo vínculo no se pudo guardar (factura → pedido). Vive fuera
+ * del componente para sobrevivir al cambio de pestaña: "Crear pedido" vincula este en vez de
+ * crear otro igual.
+ */
+const pedidosSinVincular = new Map<string, CreateOrderResult>();
 
 export function Facturas() {
   const { pendingAction, setPendingAction } = useNavigation();
@@ -619,6 +626,17 @@ export function Facturas() {
       let order: CreateOrderResult | null = null;
       let venndeloError = false;
       try {
+        // Sin espacio para registrar el pedido no se crea: quedaría en Venndelo sin rastro local.
+        reservarEspacio();
+      } catch {
+        toast.error(
+          `La factura ${f.numero} está guardada, pero NO se creó el pedido en Venndelo porque no hay espacio para registrarlo. Libera espacio y usa "Crear pedido" en el historial.`,
+          { duration: Infinity }
+        );
+        setCreatingVenndelo(false);
+        return;
+      }
+      try {
         order = await createOrder(f, itemsOrden, config.api_key_venndelo, {
           ciudad_origen: config.ciudad_origen || '',
           empresa_nome: config.empresa_nome || '',
@@ -665,6 +683,8 @@ export function Facturas() {
           </div>
         ), { duration: 15000 });
         setCreatingVenndelo(false);
+      } finally {
+        liberarReserva();
       }
 
       if (venndeloError) {
@@ -673,11 +693,21 @@ export function Facturas() {
         // Guardar el vínculo apenas Venndelo responde, antes de crear envío/guía (que
         // pueden tardar ~40 s): si la app se cierra o falla a mitad, la factura ya queda
         // ligada al pedido y no se ofrece "Crear pedido" (que lo duplicaría).
-        updateFacturaVenndelo(f.id, {
-          venndeloOrderId: order.id,
-          pin: order.pin,
-          status: order.status
-        });
+        try {
+          updateFacturaVenndelo(f.id, {
+            venndeloOrderId: order.id,
+            pin: order.pin,
+            status: order.status
+          });
+        } catch {
+          pedidosSinVincular.set(f.id, order);
+          toast.error(
+            `El pedido ${order.pin || order.id} SÍ se creó en Venndelo, pero no quedó registrado en la factura ${f.numero}. Anota este número. Libera espacio y, sin cerrar la app, pulsa "Crear pedido" en esa factura: se vinculará este pedido, no se creará otro.`,
+            { duration: Infinity }
+          );
+          setCreatingVenndelo(false);
+          return;
+        }
 
         let tracking = '';
         let labelUrl = '';
@@ -743,17 +773,25 @@ export function Facturas() {
         const totalReal = montos.total;
         const descuentoReal = montos.descuento;
 
-        updateFacturaVenndelo(f.id, {
-          venndeloOrderId: order.id,
-          tracking,
-          labelUrl,
-          pin: order.pin,
-          status: order.status,
-          shipmentCreated,
-          venndeloLabelLocalPath: localPath || undefined,
-          ...(montos.reconciliaFlete || montos.ajustadoAVenndelo ? { costoEnvio: costoEnvioReal, total: totalReal } : {}),
-          ...(montos.ajustadoAVenndelo ? { descuento: descuentoReal } : {})
-        });
+        try {
+          updateFacturaVenndelo(f.id, {
+            venndeloOrderId: order.id,
+            tracking,
+            labelUrl,
+            pin: order.pin,
+            status: order.status,
+            shipmentCreated,
+            venndeloLabelLocalPath: localPath || undefined,
+            ...(montos.reconciliaFlete || montos.ajustadoAVenndelo ? { costoEnvio: costoEnvioReal, total: totalReal } : {}),
+            ...(montos.ajustadoAVenndelo ? { descuento: descuentoReal } : {})
+          });
+        } catch {
+          // La factura y su pedido ya están guardados: no se pide repetir la venta.
+          toast.error(
+            `La factura ${f.numero} y su pedido ${order.pin || order.id} quedaron registrados, pero no se guardaron la guía ni los valores finales de Venndelo (total ${formatCurrency(totalReal)}). Libera espacio y usa el botón Guía.`,
+            { duration: Infinity }
+          );
+        }
 
         const verificacion = montos.verificacion;
         if (verificacion && !verificacion.cuadra) {
@@ -798,6 +836,15 @@ export function Facturas() {
     }
     const f = getFacturaById(factura.id);
     if (!f || f.estado !== 'activa' || f.venndelo_order_id) {
+      loadData();
+      return;
+    }
+
+    const yaCreado = pedidosSinVincular.get(f.id);
+    if (yaCreado) {
+      updateFacturaVenndelo(f.id, { venndeloOrderId: yaCreado.id, pin: yaCreado.pin, status: yaCreado.status });
+      pedidosSinVincular.delete(f.id);
+      toast.success(`Pedido ${yaCreado.pin || yaCreado.id} vinculado a la factura ${f.numero}. Genera la guía con el botón Guía.`, { duration: 10000 });
       loadData();
       return;
     }
@@ -894,7 +941,12 @@ export function Facturas() {
       await cancelOrder(orderId, config.api_key_venndelo);
       const confirmado = await getOrder(orderId, config.api_key_venndelo);
       if (confirmado?.status === 'CANCELLED') {
-        updateFacturaVenndelo(f.id, { venndeloOrderId: orderId, status: 'CANCELLED' });
+        try {
+          updateFacturaVenndelo(f.id, { venndeloOrderId: orderId, status: 'CANCELLED' });
+        } catch {
+          toast.error(`El pedido SÍ se canceló en Venndelo, pero la factura ${f.numero} no guardó ese estado. Libera espacio y consúltala con el botón Orden.`, { duration: Infinity });
+          return;
+        }
         toast.success(`Pedido cancelado en Venndelo. La factura ${f.numero} sigue activa: anúlala o crea el pedido de nuevo.`, { duration: 10000 });
       } else {
         toast.error(`Venndelo no confirmó la cancelación (estado: ${confirmado?.status || 'desconocido'}). Revísalo en el panel de Venndelo.`, { duration: 15000 });
@@ -943,26 +995,48 @@ export function Facturas() {
     const tieneVenndelo = factura.tipo_pedido === 'nacional' && !!factura.venndelo_order_id;
     const refPedido = factura.venndelo_pin || factura.venndelo_order_id;
 
+    const sinVincular = pedidosSinVincular.get(factura.id);
+    if (sinVincular) {
+      toast.error(`Esta factura tiene el pedido ${sinVincular.pin || sinVincular.id} en Venndelo sin registrar. Pulsa primero "Crear pedido" para vincularlo y después anúlala.`, { duration: 15000 });
+      return;
+    }
+
     if (tieneVenndelo && !anularError) {
       const config = getConfiguracion();
       if (!config.api_key_venndelo) {
         setAnularError(`No hay API Key de Venndelo configurada: no se puede cancelar el pedido ${refPedido}. Si anulas igual, el pedido seguirá activo en Venndelo y podría despacharse y cobrarse.`);
         return;
       }
+      try {
+        reservarEspacio();
+      } catch {
+        toast.error('No se canceló el pedido ni se anuló la factura: no hay espacio para guardar el cambio.', { duration: 15000 });
+        return;
+      }
       setAnulando(true);
       try {
         await cancelOrder(factura.venndelo_order_id, config.api_key_venndelo);
-        anularFactura(factura.id, motivoAnulacion);
-        updateFacturaVenndelo(factura.id, {
-          venndeloOrderId: factura.venndelo_order_id,
-          status: 'CANCELLED'
-        });
+        liberarReserva();
+        try {
+          enTransaccion(() => {
+            anularFacturaDB(factura.id, motivoAnulacion);
+            updateFacturaVenndelo(factura.id, {
+              venndeloOrderId: factura.venndelo_order_id,
+              status: 'CANCELLED'
+            });
+          });
+        } catch {
+          // Venndelo responde "ya cancelado" al reintentar, así que basta con anular otra vez.
+          toast.error(`El pedido ${refPedido} SÍ se canceló en Venndelo, pero la factura ${factura.numero} sigue activa porque no se pudo guardar. Libera espacio y anúlala otra vez.`, { duration: Infinity });
+          return;
+        }
         toast.success(`Pedido ${refPedido} cancelado en Venndelo y factura anulada`);
         cerrarAnular();
         loadData();
       } catch (e: any) {
         setAnularError(`Venndelo no confirmó la cancelación del pedido ${refPedido}: ${e?.message || e}. Puede que ya esté despachado: revisa el panel de Venndelo. Si anulas igual, el pedido seguirá activo y podría cobrarse.`);
       } finally {
+        liberarReserva();
         setAnulando(false);
       }
       return;

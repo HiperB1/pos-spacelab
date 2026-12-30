@@ -1,5 +1,6 @@
 import { saveAs } from 'file-saver';
 import * as db from './database';
+import { guardarPreferencia } from './preferencias';
 
 export interface BackupData {
   version: string;
@@ -27,7 +28,7 @@ export function exportDatabaseToJSON(): void {
   const date = new Date().toISOString().split('T')[0];
   saveAs(blob, `dg-facturacion-backup-${date}.json`);
 
-  localStorage.setItem('dg_facturacion_last_backup', new Date().toISOString());
+  guardarPreferencia('dg_facturacion_last_backup', new Date().toISOString());
 }
 
 /**

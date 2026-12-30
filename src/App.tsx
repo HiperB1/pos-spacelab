@@ -17,6 +17,8 @@ import { NavigationProvider, useNavigation } from './context/NavigationContext';
 import { GlobalSearch } from './components/ui/GlobalSearch';
 import { KeyboardShortcutsGuide } from './components/ui/KeyboardShortcuts';
 import { ChangelogModal } from './components/ChangelogModal';
+import { AvisoAlmacenamiento } from './components/AvisoAlmacenamiento';
+import { guardarPreferencia } from './lib/preferencias';
 import './components/styles.css';
 
 function AppContent() {
@@ -30,7 +32,7 @@ function AppContent() {
 
   function handleCloseChangelog() {
     if (currentVersion) {
-      localStorage.setItem('dg_last_version_seen', currentVersion);
+      guardarPreferencia('dg_last_version_seen', currentVersion);
     }
     setShowChangelog(false);
   }
@@ -101,20 +103,6 @@ function AppContent() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  // Notifica fallos de persistencia que antes ocurrían en silencio (cuota de
-  // localStorage llena / almacenamiento no disponible). Sin esto el usuario
-  // seguiría operando creyendo que sus cambios se guardan.
-  useEffect(() => {
-    const handleSaveError = () => {
-      toast.error(
-        'No se pudieron guardar los cambios: almacenamiento lleno o no disponible. Exporte un backup y libere espacio.',
-        { duration: 10000 }
-      );
-    };
-    window.addEventListener('db-save-error', handleSaveError);
-    return () => window.removeEventListener('db-save-error', handleSaveError);
-  }, []);
-
   if (loading) {
     return (
       <div className="flex flex-col items-center justify-center h-screen bg-[#0a0a1a] text-white">
@@ -157,6 +145,8 @@ function AppContent() {
       )}
 
       <ChangelogModal show={showChangelog} onClose={handleCloseChangelog} />
+
+      <AvisoAlmacenamiento />
       
       <Toaster
         position="bottom-right"
