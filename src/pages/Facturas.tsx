@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { getAllFacturas, getFacturaById, createFactura, getSiguienteNumero, anularFactura, getConfiguracion } from '../lib/facturas';
-import { getProdutos, getCombos, getClientes, updateFacturaVenndelo, desvincularPedidoVenndelo, anularFactura as anularFacturaDB, enTransaccion, reservarEspacio, liberarReserva } from '../lib/database';
+import { getProdutos, getCombos, getClientes, getFaltantesStock, updateFacturaVenndelo, desvincularPedidoVenndelo, anularFactura as anularFacturaDB, enTransaccion, reservarEspacio, liberarReserva } from '../lib/database';
 import { gerarPDFFactura, gerarPDFGuia } from '../lib/pdf';
 import { getCiudades, createOrder, createShipment, generateLabel, getOrder, cancelOrder, distribuirDescuento, saldoContraEntrega, reconciliarMontosFactura, type CreateOrderResult, type OrderItemInput } from '../lib/venndelo';
 import { cotizarEnvioSimple, type ItemEnvio } from '../lib/envio';
@@ -9,6 +9,7 @@ import { pesoCombo } from '../lib/pesoMedidas';
 import { fechaLocalISO, formatearFecha } from '../lib/fechas';
 import { validarMontosFactura } from '../lib/facturaValidacion';
 import { debeSugerirAnticipo, aplicarSugerenciaAnticipo, anticipoTrasCotizar } from '../lib/anticipoSugerencia';
+import type { Faltante } from '../lib/existencias';
 import type { CiudadVenndelo } from '../lib/venndelo';
 import { exportToExcel, exportToCSV } from '../lib/export';
 import { DataTable, DataTableColumn } from '../components/ui/DataTable';
@@ -225,6 +226,8 @@ export function Facturas() {
   // el pedido): el ref corta en seco la segunda llamada; el estado deshabilita el botón.
   const submittingRef = useRef(false);
   const [submitting, setSubmitting] = useState(false);
+  // Lo que falta en stock, esperando que el usuario confirme la venta.
+  const [faltantes, setFaltantes] = useState<Faltante[] | null>(null);
   const [costoEnvio, setCostoEnvio] = useState(0);
   const [cargandoEnvio, setCargandoEnvio] = useState(false);
   const [envioCalculado, setEnvioCalculado] = useState(false);
@@ -439,20 +442,24 @@ export function Facturas() {
     }
   }
 
-  async function handleSubmit(e: React.FormEvent) {
+  function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    void enviarFactura(false);
+  }
+
+  async function enviarFactura(venderSinExistencias: boolean) {
     if (submittingRef.current) return;
     submittingRef.current = true;
     setSubmitting(true);
     try {
-      await emitirFactura();
+      await emitirFactura(venderSinExistencias);
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
     }
   }
 
-  async function emitirFactura() {
+  async function emitirFactura(venderSinExistencias: boolean) {
     const validItems = items.filter(i => i.descripcion && i.quantidade > 0);
     if (validItems.length === 0) {
       toast.error('Debe agregar al menos un ítem válido');
@@ -489,6 +496,13 @@ export function Facturas() {
       ancho_cm: item.ancho_cm,
       largo_cm: item.largo_cm,
     }));
+
+    // Antes de cotizar o guardar: si se cancela aquí, no quedó nada ni en local ni en Venndelo.
+    const sinStock = venderSinExistencias ? [] : getFaltantesStock(itemsParaGuardar);
+    if (sinStock.length > 0) {
+      setFaltantes(sinStock);
+      return;
+    }
 
     let costoEnvioFinal = costoEnvio;
     let anticipoFinal = aplicaAnticipo ? anticipoEnvio : 0;
@@ -543,7 +557,8 @@ export function Facturas() {
         tipo_pedido: tipoPedido,
         payment_method_code: paymentMethod,
         ciudad_destino: tipoPedido === 'nacional' ? ciudadDestino : '',
-        barrio_medellin: tipoPedido === 'local' ? barrioMedellin : ''
+        barrio_medellin: tipoPedido === 'local' ? barrioMedellin : '',
+        vender_sin_existencias: venderSinExistencias
       });
 
       if (tipoPedido === 'nacional') {
@@ -2042,6 +2057,30 @@ export function Facturas() {
             </div>
           </div>
         ) : null}
+      </Modal>
+
+      {/* Modal Confirmar venta sin existencias */}
+      <Modal show={!!faltantes} onClose={() => setFaltantes(null)} title="No hay existencias suficientes" size="md">
+        <div className="space-y-4">
+          <p className="text-white/80">Esta venta pide más de lo que hay en inventario:</p>
+          <ul className="space-y-2 max-h-[40vh] overflow-y-auto">
+            {faltantes?.map((f, i) => (
+              <li key={i} className="bg-yellow-500/10 border border-yellow-500/30 rounded-2xl p-3 text-sm text-white">
+                <p className="font-bold">{f.nombre}</p>
+                <p className="text-white/70">
+                  Pide {f.pedido}, hay {f.disponible}: <b className="text-yellow-400">{f.falta === 1 ? 'falta 1 unidad' : `faltan ${f.falta} unidades`}</b>
+                </p>
+              </li>
+            ))}
+          </ul>
+          <p className="text-sm text-white/50">
+            Si continúas, el inventario de estos productos queda en 0. Si cancelas, no se guarda nada{tipoPedido === 'nacional' ? ' ni se crea el pedido en Venndelo' : ''}.
+          </p>
+          <div className="flex justify-end gap-3">
+            <Button variant="secondary" onClick={() => setFaltantes(null)}>Cancelar</Button>
+            <Button onClick={() => { setFaltantes(null); void enviarFactura(true); }}>Vender de todas formas</Button>
+          </div>
+        </div>
       </Modal>
     </div>
   );

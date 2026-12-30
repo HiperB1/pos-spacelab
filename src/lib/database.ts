@@ -1,7 +1,8 @@
 import { calcularSaldo, esFacturaAdeudada, estadoFacturas, motivoNoBorrarDomiciliario } from './abonos';
 import { descartarDomicilios } from './despacho';
 import { fechaLocalISO } from './fechas';
-import type { Cliente, MateriaPrima, Subproducto, Produto, Combo, Factura, FacturaItem, Configuracion, Domiciliario, Cotizacion, CotizacionItem, NotaCredito, NotaCreditoItem, Abono } from './types';
+import { calcularFaltantes, describirFaltantes, type Faltante, type LineaVenta } from './existencias';
+import type { Cliente, MateriaPrima, Subproducto, Produto, Combo, Factura, FacturaItem, StockDescontado, Configuracion, Domiciliario, Cotizacion, CotizacionItem, NotaCredito, NotaCreditoItem, Abono } from './types';
 
 type DataStore = {
   configuracion: Configuracion;
@@ -510,6 +511,37 @@ function siguienteConsecutivo(): { consecutivo: number; numero: string } {
   return { consecutivo, numero: formatear() };
 }
 
+/** Productos y combos que no alcanzan para esta venta. Vacío si hay de todo. */
+export function getFaltantesStock(items: LineaVenta[]): Faltante[] {
+  return calcularFaltantes(items, store.productos, store.combos);
+}
+
+/**
+ * Descuenta una línea vendida y devuelve lo que se descontó de verdad: si no alcanza, baja a 0
+ * y no más. Se guarda en la línea para que anularFactura() devuelva exactamente eso.
+ */
+function descontarStock(item: LineaVenta): StockDescontado[] {
+  const descontado: StockDescontado[] = [];
+  const descontar = (tipo: StockDescontado['tipo'], id: string, pedido: number) => {
+    const fila = tipo === 'combo' ? getCombo(id) : getProduto(id);
+    const quantidade = Math.min(pedido, Math.max(0, fila?.quantidade_stock || 0));
+    if (quantidade <= 0) return;
+    if (tipo === 'combo') adjustComboStock(id, -quantidade);
+    else adjustProdutoStock(id, -quantidade);
+    descontado.push({ tipo, id, quantidade });
+  };
+
+  if (item.tipo_item === 'produto' && item.produto_id) {
+    descontar('produto', item.produto_id, item.quantidade);
+  } else if (item.tipo_item === 'combo' && item.combo_id) {
+    descontar('combo', item.combo_id, item.quantidade);
+    for (const cp of getCombo(item.combo_id)?.productos ?? []) {
+      descontar('produto', cp.produto_id, cp.quantidade * item.quantidade);
+    }
+  }
+  return descontado;
+}
+
 export const createFactura = transaccion(function createFactura(data: any): any {
   const id = crypto.randomUUID();
   const { consecutivo, numero } = siguienteConsecutivo();
@@ -529,6 +561,10 @@ export const createFactura = transaccion(function createFactura(data: any): any 
   }
   if (descuento > subtotal) {
     throw new Error('El descuento no puede superar el subtotal de los productos.');
+  }
+  const faltantes = getFaltantesStock(data.items);
+  if (faltantes.length > 0 && !data.vender_sin_existencias) {
+    throw new Error(`No hay existencias suficientes: ${describirFaltantes(faltantes)}. Confirma la venta para continuar.`);
   }
   const costoEnvio = data.costo_envio || 0;
   const iva = 0; // IVA no aplica en MySpace — el campo existe por compatibilidad
@@ -564,6 +600,8 @@ export const createFactura = transaccion(function createFactura(data: any): any 
   
   store.facturas.push(factura);
   
+  // Stock se descuenta al crear la factura, no al despachar.
+  // anularFactura() hace el movimiento inverso si se cancela.
   const items: FacturaItem[] = data.items.map((i: any) => ({
     id: crypto.randomUUID(),
     factura_id: id,
@@ -573,26 +611,11 @@ export const createFactura = transaccion(function createFactura(data: any): any 
     descripcion: i.descripcion,
     quantidade: i.quantidade,
     precio: i.precio,
-    total: i.quantidade * i.precio
+    total: i.quantidade * i.precio,
+    stock_descontado: descontarStock(i)
   }));
   
   store.factura_items.push(...items);
-
-  // Stock se descuenta al crear la factura, no al despachar.
-  // anularFactura() hace el movimiento inverso si se cancela.
-  for (const item of data.items) {
-    if (item.tipo_item === 'produto' && item.produto_id) {
-      adjustProdutoStock(item.produto_id, -item.quantidade);
-    } else if (item.tipo_item === 'combo' && item.combo_id) {
-      const combo = getCombo(item.combo_id);
-      if (combo) {
-        adjustComboStock(item.combo_id, -item.quantidade);
-        for (const cp of combo.productos) {
-          adjustProdutoStock(cp.produto_id, -(cp.quantidade * item.quantidade));
-        }
-      }
-    }
-  }
 
   store.configuracion.siguiente_numero = consecutivo + 1;
   save();
@@ -677,7 +700,13 @@ export const anularFactura = transaccion(function anularFactura(id: string, moti
     const items = store.factura_items.filter(i => i.factura_id === id);
     
     for (const item of items) {
-      if (item.tipo_item === 'produto' && item.produto_id) {
+      if (item.stock_descontado) {
+        for (const d of item.stock_descontado) {
+          if (d.tipo === 'combo') adjustComboStock(d.id, d.quantidade);
+          else adjustProdutoStock(d.id, d.quantidade);
+        }
+      // Facturas de versiones anteriores: no se sabe cuánto se descontó, se devuelve lo vendido.
+      } else if (item.tipo_item === 'produto' && item.produto_id) {
         adjustProdutoStock(item.produto_id, item.quantidade);
       } else if (item.tipo_item === 'combo' && item.combo_id) {
         const combo = getCombo(item.combo_id);

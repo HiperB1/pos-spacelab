@@ -36,6 +36,8 @@ export function createFactura(data: {
   payment_method_code?: 'COD' | 'EXTERNAL_PAYMENT';
   ciudad_destino?: string;
   barrio_medellin?: string;
+  /** El usuario ya confirmó que vende más de lo que hay. */
+  vender_sin_existencias?: boolean;
 }): Factura & { items: FacturaItem[] } {
   const factura = db.createFactura(data);
   showToast.success('Factura creada exitosamente');
