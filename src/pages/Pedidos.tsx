@@ -10,6 +10,7 @@ import { Input } from '../components/ui/Input';
 import { Badge } from '../components/ui/Badge';
 import { DataTable, DataTableColumn } from '../components/ui/DataTable';
 import { toast } from '../lib/toast';
+import { formatearFecha } from '../lib/fechas';
 import { prepararImagen, LIMITE_COMPROBANTE } from '../lib/imagenes';
 import { 
   Truck, 
@@ -221,7 +222,7 @@ export function Pedidos() {
 
   const columns: DataTableColumn<any>[] = [
     { key: 'numero', header: 'Factura #', sortable: true },
-    { key: 'fecha', header: 'Fecha', render: (f) => new Date(f.fecha).toLocaleDateString('es-CO') },
+    { key: 'fecha', header: 'Fecha', render: (f) => formatearFecha(f.fecha) },
     { 
       key: 'cliente_nome', 
       header: 'Cliente', 
@@ -562,7 +563,7 @@ export function Pedidos() {
                           {!pagada && abonado > 0 && (
                             <p className="text-xs text-amber-400">Abonado {formatCurrency(abonado)} · resta {formatCurrency(restante)}</p>
                           )}
-                          <p className="text-xs text-white/40">{new Date(f.fecha).toLocaleDateString('es-CO')}</p>
+                          <p className="text-xs text-white/40">{formatearFecha(f.fecha)}</p>
                         </div>
                       </div>
                     </div>
@@ -589,7 +590,7 @@ export function Pedidos() {
                         <p className="text-[10px] text-white/30 uppercase tracking-wider">{a.factura_ids?.length ? 'Por facturas' : 'Manual'}</p>
                       </div>
                       <div className="text-right">
-                        <p className="text-xs text-white/40">{new Date(a.fecha).toLocaleDateString('es-CO')}</p>
+                        <p className="text-xs text-white/40">{formatearFecha(a.fecha)}</p>
                         {a.comprobante && (
                           <button
                             onClick={() => a.comprobante && setShowComprobante(a.comprobante)}

@@ -1,5 +1,6 @@
 import { calcularSaldo, esFacturaAdeudada, estadoFacturas, motivoNoBorrarDomiciliario } from './abonos';
 import { descartarDomicilios } from './despacho';
+import { fechaLocalISO } from './fechas';
 import type { Cliente, MateriaPrima, Subproducto, Produto, Combo, Factura, FacturaItem, Configuracion, Domiciliario, Cotizacion, CotizacionItem, NotaCredito, NotaCreditoItem, Abono } from './types';
 
 type DataStore = {
@@ -546,7 +547,7 @@ export const createFactura = transaccion(function createFactura(data: any): any 
     tipo_identificacion: data.tipo_identificacion || 'CC',
     cliente_direccion: data.cliente_direccion,
     barrio_medellin: data.barrio_medellin || '',
-    fecha: new Date().toISOString().split('T')[0],
+    fecha: fechaLocalISO(),
     subtotal,
     iva,
     descuento,
@@ -693,7 +694,7 @@ export const anularFactura = transaccion(function anularFactura(id: string, moti
       ...store.facturas[idx],
       estado: 'anulada',
       motivo_anulacion: motivo,
-      fecha_anulacion: new Date().toISOString().split('T')[0]
+      fecha_anulacion: fechaLocalISO()
     };
     save();
   }
@@ -924,8 +925,8 @@ export const createCotizacion = transaccion(function createCotizacion(data: any)
     cliente_nit: data.cliente_nit,
     cliente_direccion: data.cliente_direccion,
     ciudad: data.ciudad,
-    fecha: new Date().toISOString().split('T')[0],
-    fecha_vencimiento: fechaVencimiento.toISOString().split('T')[0],
+    fecha: fechaLocalISO(),
+    fecha_vencimiento: fechaLocalISO(fechaVencimiento),
     validez_dias: validezDias,
     subtotal,
     iva,
@@ -1007,7 +1008,7 @@ export const createNotaCredito = transaccion(function createNotaCredito(data: an
     cliente_nome: data.cliente_nome,
     cliente_nit: data.cliente_nit,
     cliente_direccion: data.cliente_direccion,
-    fecha: new Date().toISOString().split('T')[0],
+    fecha: fechaLocalISO(),
     subtotal,
     iva,
     descuento,

@@ -6,6 +6,7 @@ import { getCiudades, createOrder, createShipment, generateLabel, getOrder, canc
 import { cotizarEnvioSimple, type ItemEnvio } from '../lib/envio';
 import { esErrorAmbiguoCreacion, SOLUCION_ERROR_AMBIGUO } from '../lib/venndeloPedidoErrores';
 import { pesoCombo } from '../lib/pesoMedidas';
+import { fechaLocalISO, formatearFecha } from '../lib/fechas';
 import { validarMontosFactura } from '../lib/facturaValidacion';
 import { debeSugerirAnticipo, aplicarSugerenciaAnticipo, anticipoTrasCotizar } from '../lib/anticipoSugerencia';
 import type { CiudadVenndelo } from '../lib/venndelo';
@@ -259,14 +260,14 @@ export function Facturas() {
 
     if (filtro === 'este_mes') {
       return {
-        inicio: new Date(año, mes, 1).toISOString().split('T')[0],
-        fin: new Date(año, mes + 1, 0).toISOString().split('T')[0]
+        inicio: fechaLocalISO(new Date(año, mes, 1)),
+        fin: fechaLocalISO(new Date(año, mes + 1, 0))
       };
     }
     if (filtro === 'mes_pasado') {
       return {
-        inicio: new Date(año, mes - 1, 1).toISOString().split('T')[0],
-        fin: new Date(año, mes, 0).toISOString().split('T')[0]
+        inicio: fechaLocalISO(new Date(año, mes - 1, 1)),
+        fin: fechaLocalISO(new Date(año, mes, 0))
       };
     }
     if (filtro === 'este_año') {
@@ -1265,7 +1266,7 @@ export function Facturas() {
 
   const columns: DataTableColumn<Factura>[] = useMemo(() => [
     { key: 'numero', header: 'Número', sortable: true, searchable: true },
-    { key: 'fecha', header: 'Fecha', sortable: true, render: (item) => new Date(item.fecha).toLocaleDateString('es-CO') },
+    { key: 'fecha', header: 'Fecha', sortable: true, render: (item) => formatearFecha(item.fecha) },
     { key: 'cliente_nome', header: 'Cliente', sortable: true, searchable: true },
     {
       key: 'total',

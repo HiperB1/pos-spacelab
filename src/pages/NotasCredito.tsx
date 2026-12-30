@@ -7,6 +7,7 @@ import { Modal } from '../components/ui/Modal';
 import { Input } from '../components/ui/Input';
 import { Select } from '../components/ui/Select';
 import { toast } from 'sonner';
+import { formatearFecha } from '../lib/fechas';
 import { 
   FileText, 
   Plus, 
@@ -173,7 +174,7 @@ export function NotasCredito() {
 
   const columns: DataTableColumn<NotaCredito>[] = useMemo(() => [
     { key: 'numero', header: 'Número', sortable: true, searchable: true },
-    { key: 'fecha', header: 'Fecha', sortable: true, render: (item) => new Date(item.fecha).toLocaleDateString('es-CO') },
+    { key: 'fecha', header: 'Fecha', sortable: true, render: (item) => formatearFecha(item.fecha) },
     { key: 'factura_numero', header: 'Factura Afectada', sortable: true, searchable: true },
     { key: 'cliente_nome', header: 'Cliente', sortable: true, searchable: true },
     { 

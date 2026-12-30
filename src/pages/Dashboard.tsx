@@ -11,6 +11,7 @@ import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { getFacturas, getClientes, getSubproductos, getProdutos, getMateriasPrimas, getConfiguracion } from '../lib/database';
 import { calcularResumenVentas, ventasPorMes } from '../lib/ventas';
+import { fechaLocalISO } from '../lib/fechas';
 import { guardarPreferencia } from '../lib/preferencias';
 import { useNavigation } from '../context/NavigationContext';
 import { toast } from 'sonner';
@@ -149,7 +150,7 @@ export function Dashboard() {
   // Notificación de Meta Cumplida (Ubicada después de formatCurrency para evitar errores de referencia)
   useEffect(() => {
     if (!loading && stats.metaDiaria > 0 && stats.ventaHoy >= stats.metaDiaria) {
-      const hoy = new Date().toISOString().split('T')[0];
+      const hoy = fechaLocalISO();
       const notifiedDate = localStorage.getItem('last_goal_notification');
       
       if (notifiedDate !== hoy) {

@@ -9,6 +9,7 @@ import { Input } from '../components/ui/Input';
 import { Select } from '../components/ui/Select';
 import { Badge } from '../components/ui/Badge';
 import { toast } from 'sonner';
+import { formatearFecha } from '../lib/fechas';
 import { 
   FileText, 
   Plus, 
@@ -343,8 +344,8 @@ export function Cotizaciones() {
 
   const columns: DataTableColumn<Cotizacion>[] = useMemo(() => [
     { key: 'numero', header: 'Número', sortable: true, searchable: true },
-    { key: 'fecha', header: 'Fecha', sortable: true, render: (item) => new Date(item.fecha).toLocaleDateString('es-CO') },
-    { key: 'fecha_vencimiento', header: 'Válido hasta', sortable: true, render: (item) => new Date(item.fecha_vencimiento).toLocaleDateString('es-CO') },
+    { key: 'fecha', header: 'Fecha', sortable: true, render: (item) => formatearFecha(item.fecha) },
+    { key: 'fecha_vencimiento', header: 'Válido hasta', sortable: true, render: (item) => formatearFecha(item.fecha_vencimiento) },
     { key: 'cliente_nome', header: 'Cliente', sortable: true, searchable: true },
     { key: 'ciudad', header: 'Ciudad', sortable: true, render: (item) => item.ciudad || '-' },
     { 
