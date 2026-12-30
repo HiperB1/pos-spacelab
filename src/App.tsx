@@ -10,13 +10,15 @@ import { HistorialInventario } from './pages/HistorialInventario';
 import { ConfiguracionPage } from './pages/Configuracion';
 import { Cotizaciones } from './pages/Cotizaciones';
 import { NotasCredito } from './pages/NotasCredito';
-import { initDatabase, getConfiguracion } from './lib/database';
+import { initDatabase, getConfiguracion, recargarSiCambio } from './lib/database';
 import { sincronizarProductosVenndelo, shouldAutoSync } from './lib/venndelo';
 import { Toaster, toast } from 'sonner';
 import { NavigationProvider, useNavigation } from './context/NavigationContext';
 import { GlobalSearch } from './components/ui/GlobalSearch';
 import { KeyboardShortcutsGuide } from './components/ui/KeyboardShortcuts';
 import { ChangelogModal } from './components/ChangelogModal';
+import { AvisoAlmacenamiento } from './components/AvisoAlmacenamiento';
+import { guardarPreferencia } from './lib/preferencias';
 import './components/styles.css';
 
 function AppContent() {
@@ -30,7 +32,7 @@ function AppContent() {
 
   function handleCloseChangelog() {
     if (currentVersion) {
-      localStorage.setItem('dg_last_version_seen', currentVersion);
+      guardarPreferencia('dg_last_version_seen', currentVersion);
     }
     setShowChangelog(false);
   }
@@ -101,18 +103,19 @@ function AppContent() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  // Notifica fallos de persistencia que antes ocurrían en silencio (cuota de
-  // localStorage llena / almacenamiento no disponible). Sin esto el usuario
-  // seguiría operando creyendo que sus cambios se guardan.
+  // Otra ventana guardó cambios (`storage` solo llega a las demás ventanas). La capa de datos
+  // ya los toma antes de escribir; aquí se avisa porque lo que se ve en pantalla quedó viejo.
   useEffect(() => {
-    const handleSaveError = () => {
-      toast.error(
-        'No se pudieron guardar los cambios: almacenamiento lleno o no disponible. Exporte un backup y libere espacio.',
-        { duration: 10000 }
-      );
+    const handleStorage = () => {
+      if (!recargarSiCambio()) return;
+      toast.warning('Space Lab está abierto en otra ventana y allí se guardaron cambios. Cierra una de las dos.', {
+        id: 'otra-ventana',
+        duration: Infinity,
+        action: { label: 'Actualizar', onClick: () => window.location.reload() },
+      });
     };
-    window.addEventListener('db-save-error', handleSaveError);
-    return () => window.removeEventListener('db-save-error', handleSaveError);
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
   }, []);
 
   if (loading) {
@@ -157,6 +160,8 @@ function AppContent() {
       )}
 
       <ChangelogModal show={showChangelog} onClose={handleCloseChangelog} />
+
+      <AvisoAlmacenamiento />
       
       <Toaster
         position="bottom-right"

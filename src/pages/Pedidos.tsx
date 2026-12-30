@@ -1,8 +1,8 @@
-import { useState, useMemo } from 'react';
-import { getFacturas, getDomiciliarios, addDomiciliario, despacharFactura, deleteDomiciliario, getSaldosDomiciliarios, getFacturasDomiciliario, registrarAbono, getAbonosDomiciliario, descartarDomiciliosPendientes } from '../lib/database';
+import { useState, useMemo, useRef } from 'react';
+import { getFacturas, getDomiciliarios, addDomiciliario, despacharFactura, deleteDomiciliario, updateDomiciliario, getMotivoNoBorrarDomiciliario, getSaldosDomiciliarios, getFacturasDomiciliario, registrarAbono, getAbonosDomiciliario, descartarDomiciliosPendientes } from '../lib/database';
 import { calcularSaldo, calcularExcedente, estadoFacturas, montoSeleccion, construirAbonoPorFacturas, validarAbonoManual } from '../lib/abonos';
 import { esDomicilioPendiente, domiciliosPendientes } from '../lib/despacho';
-import type { Abono } from '../lib/types';
+import type { Abono, Domiciliario } from '../lib/types';
 import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import { Modal } from '../components/ui/Modal';
@@ -10,6 +10,8 @@ import { Input } from '../components/ui/Input';
 import { Badge } from '../components/ui/Badge';
 import { DataTable, DataTableColumn } from '../components/ui/DataTable';
 import { toast } from '../lib/toast';
+import { formatearFecha } from '../lib/fechas';
+import { prepararImagen, LIMITE_COMPROBANTE } from '../lib/imagenes';
 import { 
   Truck, 
   Package, 
@@ -48,9 +50,16 @@ export function Pedidos() {
   // Abono manual que supera el saldo, esperando confirmación.
   const [abonoExcedido, setAbonoExcedido] = useState<{ abono: Omit<Abono, 'id'>; exceso: number } | null>(null);
   const [showLimpiar, setShowLimpiar] = useState(false);
+  // Mensajero que se quiere borrar; `motivo` explica por qué no se puede, si es el caso.
+  const [borrarDomi, setBorrarDomi] = useState<{ domi: Domiciliario; motivo: string | null } | null>(null);
+  const [procesandoImagen, setProcesandoImagen] = useState(false);
+  // Descarta el resultado si mientras tanto se cerró el modal o se eligió otra imagen.
+  const imagenEnCursoRef = useRef(0);
 
   const facturas = useMemo(() => getFacturas(), [showDispatchModal, refreshTrigger]);
-  const domiciliarios = useMemo(() => getDomiciliarios(), [showDomiManager, showDispatchModal]);
+  const todosDomiciliarios = useMemo(() => [...getDomiciliarios()], [showDomiManager, showDispatchModal, refreshTrigger]);
+  const domiciliarios = todosDomiciliarios.filter(d => d.activo !== false);
+  const domiciliariosBorrados = todosDomiciliarios.filter(d => d.activo === false);
   const saldos = useMemo(() => getSaldosDomiciliarios(), [showDispatchModal, showAbonoModal, refreshTrigger]);
   const facturasDomi = useMemo(() => showAbonoModal ? getFacturasDomiciliario(showAbonoModal.domiciliario.id) : [], [showAbonoModal, refreshTrigger]);
   const abonosDomi = useMemo(() => showAbonoModal ? getAbonosDomiciliario(showAbonoModal.domiciliario.id) : [], [showAbonoModal, refreshTrigger]);
@@ -63,6 +72,8 @@ export function Pedidos() {
   const pendientesDespacho = useMemo(() => domiciliosPendientes(facturas), [facturas]);
 
   const cerrarAbonoModal = () => {
+    imagenEnCursoRef.current++;
+    setProcesandoImagen(false);
     setShowAbonoModal(null);
     setSeleccion(new Set());
     setAbonoData({ monto: '', nota: '', comprobante: '' });
@@ -124,6 +135,26 @@ export function Pedidos() {
     guardarAbono(abono);
   };
 
+  const handleComprobante = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file) return;
+    const turno = ++imagenEnCursoRef.current;
+    setProcesandoImagen(true);
+    try {
+      const comprobante = await prepararImagen(file, LIMITE_COMPROBANTE);
+      if (turno !== imagenEnCursoRef.current) return;
+      setAbonoData(prev => ({ ...prev, comprobante }));
+    } catch (error) {
+      if (turno !== imagenEnCursoRef.current) return;
+      input.value = '';
+      setAbonoData(prev => ({ ...prev, comprobante: '' }));
+      toast.error(`No se adjuntó el comprobante. ${(error as Error).message}`);
+    } finally {
+      if (turno === imagenEnCursoRef.current) setProcesandoImagen(false);
+    }
+  };
+
   const handleLimpiarPendientes = () => {
     const n = descartarDomiciliosPendientes(pendientesDespacho.map(f => f.id));
     setShowLimpiar(false);
@@ -151,7 +182,26 @@ export function Pedidos() {
     if (!newDomi.nome || !newDomi.telefono) return;
     addDomiciliario({ ...newDomi, activo: true });
     setNewDomi({ nome: '', telefono: '', placa: '' });
+    setRefreshTrigger(prev => prev + 1);
     toast.success('Domiciliario registrado');
+  };
+
+  const handleBorrarDomi = () => {
+    if (!borrarDomi) return;
+    try {
+      deleteDomiciliario(borrarDomi.domi.id);
+      toast.success('Mensajero borrado. Su historial se conserva.');
+    } catch (error) {
+      toast.error((error as Error).message);
+    }
+    setBorrarDomi(null);
+    setRefreshTrigger(prev => prev + 1);
+  };
+
+  const handleReactivarDomi = (d: Domiciliario) => {
+    updateDomiciliario(d.id, { activo: true });
+    setRefreshTrigger(prev => prev + 1);
+    toast.success(`${d.nome} vuelve a estar activo`);
   };
 
   const handleDispatch = () => {
@@ -159,7 +209,12 @@ export function Pedidos() {
       toast.error('Selecciona un domiciliario');
       return;
     }
-    despacharFactura(showDispatchModal.id, selectedDomiId);
+    try {
+      despacharFactura(showDispatchModal.id, selectedDomiId);
+    } catch (error) {
+      toast.error((error as Error).message);
+      return;
+    }
     toast.success(`Pedido ${showDispatchModal.numero} despachado`);
     setShowDispatchModal(null);
     setSelectedDomiId('');
@@ -167,7 +222,7 @@ export function Pedidos() {
 
   const columns: DataTableColumn<any>[] = [
     { key: 'numero', header: 'Factura #', sortable: true },
-    { key: 'fecha', header: 'Fecha', render: (f) => new Date(f.fecha).toLocaleDateString('es-CO') },
+    { key: 'fecha', header: 'Fecha', render: (f) => formatearFecha(f.fecha) },
     { 
       key: 'cliente_nome', 
       header: 'Cliente', 
@@ -428,7 +483,7 @@ export function Pedidos() {
                        </p>
                      </div>
                   </div>
-                  <button onClick={() => { deleteDomiciliario(d.id); toast.success('Mensajero eliminado'); }} className="text-white/20 hover:text-red-400 p-2 transition-colors">
+                  <button title="Borrar mensajero" onClick={() => setBorrarDomi({ domi: d, motivo: getMotivoNoBorrarDomiciliario(d.id) })} className="text-white/20 hover:text-red-400 p-2 transition-colors">
                     <Trash2 className="w-4 h-4" />
                   </button>
                 </div>
@@ -437,6 +492,20 @@ export function Pedidos() {
                 <div className="text-center py-12 text-white/20 italic">No hay mensajeros registrados todavía</div>
               )}
             </div>
+            {domiciliariosBorrados.length > 0 && (
+              <details className="text-sm text-white/40">
+                <summary className="cursor-pointer">Mensajeros borrados ({domiciliariosBorrados.length})</summary>
+                <p className="text-xs mt-2">Reactiva uno para ver sus facturas y abonos en Saldos.</p>
+                <div className="space-y-2 mt-2 max-h-[160px] overflow-y-auto pr-2">
+                  {domiciliariosBorrados.map(d => (
+                    <div key={d.id} className="flex items-center justify-between px-4 py-2 bg-white/5 rounded-xl">
+                      <span>{d.nome}</span>
+                      <Button size="sm" variant="secondary" onClick={() => handleReactivarDomi(d)}>Reactivar</Button>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
           </div>
         </div>
       </Modal>
@@ -494,7 +563,7 @@ export function Pedidos() {
                           {!pagada && abonado > 0 && (
                             <p className="text-xs text-amber-400">Abonado {formatCurrency(abonado)} · resta {formatCurrency(restante)}</p>
                           )}
-                          <p className="text-xs text-white/40">{new Date(f.fecha).toLocaleDateString('es-CO')}</p>
+                          <p className="text-xs text-white/40">{formatearFecha(f.fecha)}</p>
                         </div>
                       </div>
                     </div>
@@ -521,7 +590,7 @@ export function Pedidos() {
                         <p className="text-[10px] text-white/30 uppercase tracking-wider">{a.factura_ids?.length ? 'Por facturas' : 'Manual'}</p>
                       </div>
                       <div className="text-right">
-                        <p className="text-xs text-white/40">{new Date(a.fecha).toLocaleDateString('es-CO')}</p>
+                        <p className="text-xs text-white/40">{formatearFecha(a.fecha)}</p>
                         {a.comprobante && (
                           <button
                             onClick={() => a.comprobante && setShowComprobante(a.comprobante)}
@@ -570,16 +639,7 @@ export function Pedidos() {
                   <input
                     type="file"
                     accept="image/*"
-                    onChange={e => {
-                      const file = e.target.files?.[0];
-                      if (file) {
-                        const reader = new FileReader();
-                        reader.onloadend = () => {
-                          setAbonoData(prev => ({...prev, comprobante: reader.result as string}));
-                        };
-                        reader.readAsDataURL(file);
-                      }
-                    }}
+                    onChange={handleComprobante}
                     className="w-full text-sm text-white/40 file:mr-4 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-sm file:font-semibold file:bg-indigo-500/20 file:text-indigo-400 hover:file:bg-indigo-500/30"
                   />
                   {abonoData.comprobante && (
@@ -601,7 +661,7 @@ export function Pedidos() {
                       Quitar selección
                     </Button>
                   )}
-                  <Button type="submit" className="flex-1">
+                  <Button type="submit" className="flex-1" disabled={procesandoImagen}>
                     <DollarSign className="w-4 h-4 mr-2" /> Guardar abono
                   </Button>
                 </div>
@@ -625,6 +685,35 @@ export function Pedidos() {
             <Button variant="secondary" onClick={() => setAbonoExcedido(null)}>Corregir monto</Button>
             <Button onClick={() => abonoExcedido && guardarAbono(abonoExcedido.abono)}>Abonar de todas formas</Button>
           </div>
+        </div>
+      </Modal>
+
+      {/* Modal Borrar mensajero */}
+      <Modal show={!!borrarDomi} onClose={() => setBorrarDomi(null)} title={borrarDomi?.motivo ? 'No se puede borrar' : 'Borrar mensajero'} size="md">
+        <div className="space-y-4">
+          {borrarDomi?.motivo ? (
+            <>
+              <div className="flex gap-3 bg-amber-500/10 border border-amber-500/30 rounded-2xl p-4">
+                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                <p className="text-sm text-white/80"><b>{borrarDomi.domi.nome}</b> {borrarDomi.motivo}.</p>
+              </div>
+              <p className="text-sm text-white/50">Primero deja sus cuentas y pedidos al día en la pestaña Saldos.</p>
+              <div className="flex justify-end">
+                <Button variant="secondary" onClick={() => setBorrarDomi(null)}>Entendido</Button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="text-white/80">¿Borrar a <b className="text-white">{borrarDomi?.domi.nome}</b>? No tiene dinero ni pedidos pendientes.</p>
+              <p className="text-sm text-white/50">Dejará de aparecer para despachar. Sus facturas y abonos se conservan y puedes reactivarlo después.</p>
+              <div className="flex justify-end gap-3">
+                <Button variant="secondary" onClick={() => setBorrarDomi(null)}>Cancelar</Button>
+                <Button variant="danger" onClick={handleBorrarDomi}>
+                  <Trash2 className="w-4 h-4 mr-2" /> Borrar
+                </Button>
+              </div>
+            </>
+          )}
         </div>
       </Modal>
 

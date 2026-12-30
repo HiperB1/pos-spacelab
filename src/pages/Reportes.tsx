@@ -1,6 +1,7 @@
 import { useState, useMemo } from 'react';
 import { getAllFacturas } from '../lib/facturas';
 import { getProdutos } from '../lib/database';
+import { fechaLocalISO, formatearFecha } from '../lib/fechas';
 import { 
   BarChart, 
   Bar, 
@@ -37,9 +38,9 @@ const COLORS = ['#f97316', '#3b82f6', '#10b981', '#8b5cf6', '#ec4899', '#facc15'
 
 export function Reportes() {
   const [fechaInicio, setFechaInicio] = useState(
-    new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().split('T')[0]
+    fechaLocalISO(new Date(new Date().getFullYear(), new Date().getMonth(), 1))
   );
-  const [fechaFin, setFechaFin] = useState(new Date().toISOString().split('T')[0]);
+  const [fechaFin, setFechaFin] = useState(fechaLocalISO());
   const [filtroEstado, setFiltroEstado] = useState('activa');
 
   const facturas = useMemo(() => getAllFacturas(), []);
@@ -383,7 +384,7 @@ export function Reportes() {
               {reportData.listaDetallada.map((v, idx) => (
                 <tr key={idx} className="hover:bg-white/[0.02] transition-colors">
                   <td className="px-6 py-4 text-xs font-bold text-primary">{v.numero}</td>
-                  <td className="px-6 py-4 text-xs text-white/60">{new Date(v.fecha).toLocaleDateString('es-CO')}</td>
+                  <td className="px-6 py-4 text-xs text-white/60">{formatearFecha(v.fecha)}</td>
                   <td className="px-6 py-4 text-xs text-white uppercase">{v.cliente}</td>
                   <td className="px-6 py-4 text-xs text-white/80">{v.producto}</td>
                   <td className="px-6 py-4 text-center text-xs text-white">{v.cantidad}</td>

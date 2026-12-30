@@ -1,5 +1,6 @@
 import { getConfiguracion, getProdutos, addProduto, updateProductRow } from './database';
 import type { Factura } from './types';
+import { guardarPreferencia } from './preferencias';
 import { defaultsPesoMedidas } from './pesoMedidas';
 
 const VENNDELO_API_BASE = 'https://api.venndelo.com/v1/admin';
@@ -305,7 +306,7 @@ export async function sincronizarProductosVenndelo(): Promise<{
     });
   }
 
-  localStorage.setItem(VENNDELO_LAST_SYNC_KEY, new Date().toISOString());
+  guardarPreferencia(VENNDELO_LAST_SYNC_KEY, new Date().toISOString());
   return { creados, actualizados, actualizadosEnVenndelo, sinCambios, total: remotos.length };
 }
 

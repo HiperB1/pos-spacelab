@@ -1,12 +1,14 @@
 import { useState, useEffect } from 'react';
 import { getConfiguracion, updateConfiguracion } from '../lib/facturas';
 import { exportDatabaseToJSON, importDatabaseFromJSON, getLastBackupDate } from '../lib/backup';
+import { prepararImagen, LIMITE_QR } from '../lib/imagenes';
 import { getTransactionalCounts, resetTransactionalData } from '../lib/database';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
 import { ChangelogModal } from '../components/ChangelogModal';
 import { Save, Download, Upload, CheckCircle, RefreshCw, ExternalLink, Clock, AlertCircle, Zap, Sparkles, Trash2, QrCode } from 'lucide-react';
 import { toast } from 'sonner';
+import { guardarPreferencia } from '../lib/preferencias';
 import { normalizarCodigoDane, fetchCiudadesVenndelo, validarOrigenEnCiudades } from '../lib/venndelo';
 import { check, Update } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
@@ -96,7 +98,7 @@ export function ConfiguracionPage() {
             break;
         }
       });
-      localStorage.setItem('dg_last_update', new Date().toISOString());
+      guardarPreferencia('dg_last_update', new Date().toISOString());
       setLastUpdate(new Date().toLocaleDateString('es-CO'));
       setUpdateInfo(null);
       setUpdateObj(null);
@@ -165,6 +167,19 @@ export function ConfiguracionPage() {
     setSaved(true);
     toast.success('Configuración guardada correctamente');
     setTimeout(() => setSaved(false), 3000);
+  }
+
+  async function handleSubirQR(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      updateConfiguracion({ qr_guia: await prepararImagen(file, LIMITE_QR) });
+      setConfig(getConfiguracion());
+      toast.success('QR guardado. Escanéalo para confirmar que se lee.');
+    } catch (error) {
+      toast.error(`No se guardó el QR. ${(error as Error).message}`);
+    }
   }
 
   function handleExportBackup() {
@@ -312,19 +327,7 @@ export function ConfiguracionPage() {
                         type="file"
                         accept="image/*"
                         className="hidden"
-                        onChange={e => {
-                          const file = e.target.files?.[0];
-                          if (!file) return;
-                          const reader = new FileReader();
-                          reader.onload = ev => {
-                            const base64 = ev.target?.result as string;
-                            updateConfiguracion({ qr_guia: base64 });
-                            setConfig(getConfiguracion());
-                            toast.success('QR guardado');
-                          };
-                          reader.readAsDataURL(file);
-                          e.target.value = '';
-                        }}
+                        onChange={handleSubirQR}
                       />
                     </label>
                     {config.qr_guia && (

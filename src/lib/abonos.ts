@@ -133,6 +133,42 @@ export function construirAbonoPorFacturas(
   };
 }
 
+const pesos = (n: number) => `$ ${Math.round(n).toLocaleString('es-CO')}`;
+
+/**
+ * Motivo por el que un domiciliario no se puede borrar, o null si se puede.
+ * Pendiente = saldo en cualquier sentido, o pedidos en despacho que aún no están pagados.
+ */
+export function motivoNoBorrarDomiciliario(
+  domiciliarioId: string,
+  facturas: Factura[],
+  abonos: Abono[]
+): string | null {
+  const suyos = abonos.filter(a => a.domiciliario_id === domiciliarioId);
+  const adeudadas = facturas.filter(f => esFacturaAdeudada(f, domiciliarioId));
+  const motivos: string[] = [];
+
+  const saldo = calcularSaldo(adeudadas, suyos);
+  if (saldo > 0) motivos.push(`debe ${pesos(saldo)}`);
+  const aFavor = calcularExcedente(adeudadas, suyos);
+  if (aFavor > 0) motivos.push(`tiene un saldo a favor de ${pesos(aFavor)}`);
+
+  const sinPagar = estadoFacturas(adeudadas, suyos)
+    .filter(e => !e.pagada && e.factura.estado_entrega === 'en_despacho')
+    .map(e => e.factura);
+  // 'despachado' viene de versiones viejas y no entra en el saldo
+  const viejos = facturas.filter(f =>
+    f.domiciliario_id === domiciliarioId && f.estado === 'activa' && !f.pagada &&
+    (f.estado_entrega as string) === 'despachado'
+  );
+  const pedidos = [...sinPagar, ...viejos].map(f => f.numero);
+  if (pedidos.length > 0) {
+    const lista = pedidos.slice(0, 5).join(', ') + (pedidos.length > 5 ? ` y ${pedidos.length - 5} más` : '');
+    motivos.push(`tiene ${pedidos.length} pedido${pedidos.length !== 1 ? 's' : ''} pendiente${pedidos.length !== 1 ? 's' : ''} (${lista})`);
+  }
+  return motivos.length > 0 ? motivos.join(' y ') : null;
+}
+
 export type ValidacionAbonoManual =
   | { ok: true; monto: number; excede: false }
   | { ok: true; monto: number; excede: true; exceso: number }

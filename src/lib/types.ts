@@ -142,6 +142,12 @@ export interface Factura {
   pagada?: boolean;
 }
 
+export interface StockDescontado {
+  tipo: 'produto' | 'combo';
+  id: string;
+  quantidade: number;
+}
+
 export interface FacturaItem {
   id: string;
   factura_id: string;
@@ -152,6 +158,8 @@ export interface FacturaItem {
   quantidade: number;
   precio: number;
   total: number;
+  /** Lo que se descontó de verdad al vender. Falta en facturas de versiones anteriores. */
+  stock_descontado?: StockDescontado[];
 }
 
 export interface Configuracion {

@@ -4,19 +4,14 @@
 //   Σ factura.total de las facturas con estado 'activa' cuya `fecha` (YYYY-MM-DD) cae en el periodo.
 //   `total` = subtotal - descuento + costo_envio (IVA siempre 0).
 
+import { fechaLocalISO } from './fechas';
+
+export { fechaLocalISO };
+
 export interface FacturaVenta {
   fecha: string;   // YYYY-MM-DD
   total: number;
   estado: string;  // 'activa' | 'anulada'
-}
-
-/** Fecha local (no UTC) como YYYY-MM-DD. `toISOString()` usa UTC y en Colombia (UTC-5)
- *  devuelve el día siguiente a partir de las 7 p. m. */
-export function fechaLocalISO(d: Date = new Date()): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const dia = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${dia}`;
 }
 
 /** Suma de ventas activas con fecha en [desde, hasta] (inclusive, comparando strings ISO). */
